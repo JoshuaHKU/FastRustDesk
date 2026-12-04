@@ -606,6 +606,10 @@ class QualityMonitor extends StatelessWidget {
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
+                      // 1.9 b107: what is actually transmitted; smaller than
+                      // the display while the host lowers its capture.
+                      _row(translate("fast_frame_size"),
+                          qualityMonitorModel.frameSizeText()),
                       // LOCAL FORK: direct vs relayed. Green for direct, orange
                       // for relayed -- the latter is not an error, but it costs
                       // latency and server bandwidth, so it is worth noticing.
@@ -615,7 +619,7 @@ class QualityMonitor extends StatelessWidget {
                           "P2P",
                           qualityMonitorModel.direct == null
                               ? '-'
-                              : (qualityMonitorModel.direct! ? 'Yes' : 'No'),
+                              : (qualityMonitorModel.direct! ? translate('fast_yes') : translate('fast_no')),
                           rightColor: qualityMonitorModel.direct == null
                               ? null
                               : (qualityMonitorModel.direct!

@@ -10,6 +10,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter_hbb/common/widgets/fast_features.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
@@ -112,6 +113,11 @@ class CachedPeerData {
 
 class FfiModel with ChangeNotifier {
   CachedPeerData cachedPeerData = CachedPeerData();
+  // FastRustDesk 1.6.0: this session is "become a second screen" (fast_features.dart).
+  bool fastSecondScreen = false;
+  /// Second screen without "allow input": input blocked in this window only.
+  bool fastSecondScreenNoInput = false;
+  Timer? fastSecondScreenTimer;
   PeerInfo _pi = PeerInfo();
   int? lastUserDisplay;
   int? pendingMonitorRestore;
@@ -1456,8 +1462,9 @@ class FfiModel with ChangeNotifier {
     if (connType == ConnType.defaultConn) {
       setViewOnly(
           peerId,
-          bind.sessionGetToggleOptionSync(
-              sessionId: sessionId, arg: kOptionToggleViewOnly));
+          fastSecondScreenNoInput ||
+              bind.sessionGetToggleOptionSync(
+                  sessionId: sessionId, arg: kOptionToggleViewOnly));
       setShowMyCursor(bind.sessionGetToggleOptionSync(
           sessionId: sessionId, arg: kOptionToggleShowMyCursor));
     }
@@ -1487,6 +1494,12 @@ class FfiModel with ChangeNotifier {
 
     if (!isCache) {
       tryUseAllMyDisplaysForTheRemoteSession(peerId);
+    }
+    if (!isCache &&
+        connType == ConnType.defaultConn &&
+        !fastSecondScreen &&
+        parent.target != null) {
+      fastSecondScreenBegin(parent.target!, _pi);
     }
   }
 
@@ -1903,6 +1916,11 @@ class ImageModel with ChangeNotifier {
 
   ui.Image? get image => _image;
 
+  // LOCAL FORK (1.9 b106): the display size the current image stands for when
+  // the peer captured it smaller (P1-c downscale); null when they match.
+  Size? _displaySize;
+  Size? get displaySize => _displaySize;
+
   String id = '';
 
   late final SessionID sessionId;
@@ -1962,18 +1980,33 @@ class ImageModel with ChangeNotifier {
   decodeAndUpdate(int display, Uint8List rgba) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    var w = rect?.width.toInt() ?? 0;
+    var h = rect?.height.toInt() ?? 0;
+    int? rowBytes;
+    Size? displaySize;
+    // LOCAL FORK (1.9 b106): decode a downscaled capture at its own size and
+    // let the painter stretch it, instead of reading it as a display-size frame.
+    final dims = platformFFI.getRgbaDims(sessionId, display);
+    if (dims != null && (dims.$1 != w || dims.$2 != h) && w > 0 && h > 0) {
+      displaySize = Size(w.toDouble(), h.toDouble());
+      w = dims.$1;
+      h = dims.$2;
+      rowBytes = rgba.length ~/ h;
+    }
     final image = await img.decodeImageFromPixels(
       rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
+      w,
+      h,
       isWeb | isWindows | isLinux
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
+      rowBytes: rowBytes,
     );
     if (parent.target?.id != pid) {
       image?.dispose();
       return;
     }
+    _displaySize = displaySize;
     await update(image);
   }
 
@@ -2250,6 +2283,10 @@ class CanvasModel with ChangeNotifier {
   // to avoid hammering a non-functional Bump Mouse
   bool _bumpMouseIsWorking = true;
   ViewStyle _lastViewStyle = ViewStyle.defaultViewStyle();
+  // 1.9 b108: the window size last reported to the host (`fast_view_size`,
+  // `w << 16 | h` physical pixels, -1 = no limit) and its debounce timer.
+  int fastViewSizeSent = -1;
+  Timer? _fastViewSizeTimer;
 
   Timer? _timerMobileFocusCanvasCursor;
   Timer? _timerMobileRestoreCanvasOffset;
@@ -2419,6 +2456,43 @@ class CanvasModel with ChangeNotifier {
       parent.target?.inputModel.refreshMousePos();
     }
     tryUpdateScrollStyle(Duration.zero, style);
+    _reportViewSize(style, displayWidth, displayHeight);
+  }
+
+  /// 1.9 b108: tell the host how many physical pixels this window gives the
+  /// display, so it does not encode pixels that are scaled away here. Only
+  /// when the display is shown smaller than native ("adaptive" or a custom
+  /// scale below 100%); "original" or all displays = no limit. Sent 1.5 s
+  /// after the size settles and only on a change of more than 5%: each change
+  /// restarts the host's capture.
+  void _reportViewSize(String style, int dw, int dh) {
+    final ffi = parent.target;
+    if (ffi == null || !isDesktop) return;
+    final pi = ffi.ffiModel.pi;
+    var v = -1;
+    if (style != kRemoteViewStyleOriginal &&
+        pi.currentDisplay != kAllDisplayValue &&
+        !ffi.ffiModel.isPeerLinux &&
+        dw > 0 &&
+        dh > 0) {
+      final w = (dw * _scale * _devicePixelRatio).round();
+      final h = (dh * _scale * _devicePixelRatio).round();
+      if (w > 0 && h > 0 && w < dw * 0.95 && h < dh * 0.95) {
+        v = (w.clamp(1, 65535) << 16) | h.clamp(1, 65535);
+      }
+    }
+    _fastViewSizeTimer?.cancel();
+    _fastViewSizeTimer = Timer(const Duration(milliseconds: 1500), () {
+      final old = fastViewSizeSent;
+      if (v == old) return;
+      if (v > 0 && old > 0) {
+        final ow = old >> 16;
+        if (((v >> 16) - ow).abs() <= ow * 0.05) return;
+      }
+      fastViewSizeSent = v;
+      bind.sessionGetCommon(
+          sessionId: sessionId, key: 'fast-view-size', param: v.toString());
+    });
   }
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
@@ -3565,6 +3639,8 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  // 1.9 b107: received frame size per display, e.g. {0: (960, 540)}.
+  Map<int, (int, int)> frameSize = {};
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3589,6 +3665,39 @@ class QualityMonitorModel with ChangeNotifier {
   /// distinguishable, because showing "No" while still connecting would claim
   /// the session is relayed when nobody knows yet.
   bool? get direct => parent.target?.ffiModel.direct;
+
+  /// 1.9 b107: the received frame size of `display` when it is smaller than
+  /// the display (the host lowered its capture resolution), else null.
+  (int, int)? downscaledFrame(int display) {
+    final f = _data.frameSize[display];
+    final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    if (f == null || rect == null) return null;
+    if (f.$1 < rect.width.toInt() - 1 && f.$2 < rect.height.toInt() - 1) {
+      return f;
+    }
+    return null;
+  }
+
+  /// "960x540" for the quality monitor, with the scale when downscaled.
+  String frameSizeText() {
+    final pi = parent.target?.ffiModel.pi;
+    if (pi == null || _data.frameSize.isEmpty) return '-';
+    final ds = pi.currentDisplay == kAllDisplayValue
+        ? List.generate(pi.displays.length, (i) => i)
+        : [pi.currentDisplay];
+    final parts = <String>[];
+    for (final d in ds) {
+      final f = _data.frameSize[d];
+      if (f == null) continue;
+      final rect = pi.getDisplayRect(d);
+      var t = '${f.$1}x${f.$2}';
+      if (rect != null && downscaledFrame(d) != null && rect.width > 0) {
+        t += ' (${(f.$1 / rect.width).toStringAsFixed(2)}x)';
+      }
+      parts.add(t);
+    }
+    return parts.isEmpty ? '-' : parts.join(' ');
+  }
 
   checkShowQualityMonitor(SessionID sessionId) async {
     final show = await bind.sessionGetToggleOption(
@@ -3639,6 +3748,20 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('frame_size') &&
+          (evt['frame_size'] as String).isNotEmpty) {
+        final m = <int, (int, int)>{};
+        for (final part in (evt['frame_size'] as String).split(' ')) {
+          final kv = part.split(':');
+          if (kv.length != 2) continue;
+          final wh = kv[1].split('x');
+          final d = int.tryParse(kv[0]);
+          final w = wh.isNotEmpty ? int.tryParse(wh[0]) : null;
+          final h = wh.length > 1 ? int.tryParse(wh[1]) : null;
+          if (d != null && w != null && h != null) m[d] = (w, h);
+        }
+        _data.frameSize = m;
       }
       notifyListeners();
     } catch (e) {
@@ -4041,6 +4164,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    fastSecondScreenEnd(this);
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }
@@ -4187,6 +4311,12 @@ class PeerInfo with ChangeNotifier {
   RxInt displaysCount = 0.obs;
   RxBool isSet = false.obs;
 
+  // FastRustDesk 1.6.0: FileVault Mac that supports a one-time unlock on restart.
+  bool get fastAuthRestart =>
+      platformAdditions['fast_fv'] == 1 &&
+      platformAdditions['fast_authrestart'] == 1;
+  // FastRustDesk 1.6.0: controlled Mac can act as "become a second screen" host.
+  bool get fastSecondScreen => platformAdditions['fast_second_screen'] == 1;
   bool get isWayland => platformAdditions[kPlatformAdditionsIsWayland] == true;
   bool get isHeadless => platformAdditions[kPlatformAdditionsHeadless] == true;
   bool get isInstalled =>

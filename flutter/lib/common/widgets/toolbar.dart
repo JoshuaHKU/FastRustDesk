@@ -903,6 +903,20 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
       },
       child: Text(translate('Show quality monitor'))));
+  // 1.9 b107: let the host lower its capture resolution on a slow link
+  // (unchecked: it keeps the resolution and lowers the frame rate instead).
+  if (isDefaultConn) {
+    const keepOption = 'fast-keep-resolution';
+    v.add(TToggleMenu(
+        value: !bind.sessionGetToggleOptionSync(
+            sessionId: sessionId, arg: keepOption),
+        onChanged: (value) async {
+          if (value == null) return;
+          await bind.sessionToggleOption(
+              sessionId: sessionId, value: keepOption);
+        },
+        child: Text(translate('fast_allow_downscale'))));
+  }
   // mute
   if (isDefaultConn && perms['audio'] != false) {
     final option = 'disable-audio';

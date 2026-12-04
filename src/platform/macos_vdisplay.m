@@ -104,6 +104,11 @@ int32_t fr_vd_probe(char *report, uint32_t cap) {
 
 // ---------------------------------------------------------------- create
 
+// objc_msgSend casts for -init… methods, with the ownership ARC must know about.
+typedef id __attribute__((ns_returns_retained)) (*fr_init1_fn)(__attribute__((ns_consumed)) id, SEL, id);
+typedef id __attribute__((ns_returns_retained)) (*fr_init_mode_fn)(__attribute__((ns_consumed)) id, SEL,
+                                                                   NSUInteger, NSUInteger, double);
+
 static id fr_make(uint32_t vendor, uint32_t product, uint32_t serial, NSString *name,
                   uint32_t max_w, uint32_t max_h, const uint32_t *modes, uint32_t n,
                   int32_t hidpi, NSString **err) {
@@ -128,14 +133,18 @@ static id fr_make(uint32_t vendor, uint32_t product, uint32_t serial, NSString *
     ((void (*)(id, SEL, CGSize))objc_msgSend)(desc, @selector(setSizeInMillimeters:), mm);
     // No queue, no colour primaries (Crisp: not needed, may interfere).
 
-    id vd = ((id (*)(id, SEL, id))objc_msgSend)([V alloc], @selector(initWithDescriptor:), desc);
+    // -init… consumes the receiver and returns +1. A plain `id (*)(id, SEL, …)` cast
+    // hides that from ARC, which then releases the +1 from -alloc a second time:
+    // harmless while init succeeds, a crash (objc_release) when it fails and has
+    // already freed self -- which is what a colliding display identity does
+    // (P0 2026-11-29, see FastRustDesk-DESIGN-v1.6.md section 15).
+    id vd = ((fr_init1_fn)objc_msgSend)([V alloc], @selector(initWithDescriptor:), desc);
     if (!vd) {
         *err = @"initWithDescriptor returned nil";
         return nil;
     }
     NSMutableArray *arr = [NSMutableArray arrayWithCapacity:n];
-    id (*mk)(id, SEL, NSUInteger, NSUInteger, double) =
-        (id (*)(id, SEL, NSUInteger, NSUInteger, double))objc_msgSend;
+    fr_init_mode_fn mk = (fr_init_mode_fn)objc_msgSend;
     for (uint32_t i = 0; i < n; i++) {
         id m = mk([M alloc], @selector(initWithWidth:height:refreshRate:), modes[i * 3],
                   modes[i * 3 + 1], (double)modes[i * 3 + 2]);
@@ -275,6 +284,44 @@ int32_t fr_vd_current_mode(uint32_t did, uint32_t *w, uint32_t *h, uint32_t *px_
 }
 
 // ---------------------------------------------------------------- destroy / lookup
+
+// FastRustDesk 1.6.0 ("become a second screen"): move a display in the arrangement.
+// P0 2026-11-29: CGConfigureDisplayOrigin fails with 1014 off the main thread and
+// works on it, so hop there. The caller must not be the main thread while holding
+// something the main thread waits for (vdisplay.rs calls this from a connection
+// task; the tray on the main thread reads only the status cache).
+int32_t fr_vd_set_origin(uint32_t did, int32_t x, int32_t y) {
+    __block CGError e = kCGErrorFailure;
+    dispatch_block_t b = ^{
+      CGDisplayConfigRef c;
+      e = CGBeginDisplayConfiguration(&c);
+      if (e != kCGErrorSuccess) return;
+      e = CGConfigureDisplayOrigin(c, did, x, y);
+      if (e != kCGErrorSuccess) {
+          CGCancelDisplayConfiguration(c);
+          return;
+      }
+      e = CGCompleteDisplayConfiguration(c, kCGConfigureForSession);
+    };
+    if ([NSThread isMainThread])
+        b();
+    else
+        dispatch_sync(dispatch_get_main_queue(), b);
+    return (int32_t)e;
+}
+
+// Bounds in points (global display space), for placement maths.
+int32_t fr_vd_bounds(uint32_t did, int32_t *x, int32_t *y, int32_t *w, int32_t *h) {
+    CGRect r = CGDisplayBounds(did);
+    if (CGRectIsEmpty(r)) return 0;
+    *x = (int32_t)r.origin.x;
+    *y = (int32_t)r.origin.y;
+    *w = (int32_t)r.size.width;
+    *h = (int32_t)r.size.height;
+    return 1;
+}
+
+uint32_t fr_main_display(void) { return CGMainDisplayID(); }
 
 int32_t fr_vd_destroy(uint32_t did, uint32_t wait_offline_ms) {
     fr_init_once();

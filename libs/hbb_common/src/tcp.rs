@@ -80,6 +80,41 @@ pub(crate) fn new_socket(addr: std::net::SocketAddr, reuse: bool) -> Result<TcpS
     Ok(socket)
 }
 
+/// FastRustDesk 1.9 (P0-2): unsent bytes the kernel may hold for a TCP socket.
+/// Without a limit, several MB of video sit in the send buffer on a congested
+/// path: the writer never blocks, so the host's link estimate (fast.6, which
+/// watches for blocked sends) never sees the congestion and never lowers the
+/// bitrate, while latency grows. 128 KB is a few frames at relay bitrates and
+/// does not cap throughput (only data not yet sent counts).
+pub const NOTSENT_LOWAT: i32 = 128 * 1024;
+
+/// Applies `NOTSENT_LOWAT` (macOS and Linux; a no-op elsewhere). Best effort.
+pub fn set_notsent_lowat(s: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[cfg(target_os = "macos")]
+        const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+        #[cfg(target_os = "linux")]
+        const TCP_NOTSENT_LOWAT: libc::c_int = 25;
+        let v: libc::c_int = NOTSENT_LOWAT;
+        let r = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                &v as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            log::debug!("TCP_NOTSENT_LOWAT not set: {}", std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = s;
+}
+
 impl FramedStream {
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
@@ -97,6 +132,7 @@ impl FramedStream {
                     super::timeout(ms_timeout, socket.connect(remote_addr)).await
                 {
                     stream.set_nodelay(true).ok();
+                    set_notsent_lowat(&stream);
                     let addr = stream.local_addr()?;
                     return Ok(Self(
                         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
@@ -340,5 +376,30 @@ impl Encrypt {
         let mut key = [0u8; secretbox::KEYBYTES];
         key[..].copy_from_slice(&symmetric_key);
         Ok(Key(key))
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod notsent_tests {
+    use super::*;
+    use std::os::unix::io::AsRawFd;
+
+    #[tokio::test]
+    async fn lowat_is_applied() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        set_notsent_lowat(&c);
+        #[cfg(target_os = "macos")]
+        const OPT: libc::c_int = 0x201;
+        #[cfg(target_os = "linux")]
+        const OPT: libc::c_int = 25;
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getsockopt(c.as_raw_fd(), libc::IPPROTO_TCP, OPT, &mut v as *mut libc::c_int as *mut libc::c_void, &mut len)
+        };
+        assert_eq!(r, 0);
+        assert_eq!(v, NOTSENT_LOWAT);
     }
 }

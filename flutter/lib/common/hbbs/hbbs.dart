@@ -179,6 +179,10 @@ class LoginRequest {
 
 class LoginResponse {
   String? access_token;
+  // FastRustDesk 1.8 (D19): signalling credential, separate from the API token.
+  String? rdv_token;
+  // D19 step 2: "p1" when the server takes one-time proofs for rdv_token.
+  String? rdv_proof;
   String? type;
   String? tfa_type;
   String? secret;
@@ -189,6 +193,8 @@ class LoginResponse {
 
   LoginResponse.fromJson(Map<String, dynamic> json) {
     access_token = json['access_token'];
+    rdv_token = json['rdv_token'];
+    rdv_proof = json['rdv_proof'];
     type = json['type'];
     tfa_type = json['tfa_type'];
     secret = json['secret'];

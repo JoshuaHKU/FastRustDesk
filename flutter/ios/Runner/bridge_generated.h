@@ -572,6 +572,10 @@ void wire_main_http_request(int64_t port_,
                             struct wire_uint_8_list *body,
                             struct wire_uint_8_list *header);
 
+void wire_main_fast_login(int64_t port_, struct wire_uint_8_list *req_json);
+
+WireSyncReturn wire_main_get_api_ca(void);
+
 WireSyncReturn wire_main_get_local_option(struct wire_uint_8_list *key);
 
 WireSyncReturn wire_main_get_use_texture_render(void);
@@ -1226,6 +1230,8 @@ static int64_t dummy_method_to_enforce_bundling(void) {
     dummy_var ^= ((int64_t) (void*) wire_main_deploy_device);
     dummy_var ^= ((int64_t) (void*) wire_main_resolve_avatar_url);
     dummy_var ^= ((int64_t) (void*) wire_main_http_request);
+    dummy_var ^= ((int64_t) (void*) wire_main_fast_login);
+    dummy_var ^= ((int64_t) (void*) wire_main_get_api_ca);
     dummy_var ^= ((int64_t) (void*) wire_main_get_local_option);
     dummy_var ^= ((int64_t) (void*) wire_main_get_use_texture_render);
     dummy_var ^= ((int64_t) (void*) wire_main_get_env);

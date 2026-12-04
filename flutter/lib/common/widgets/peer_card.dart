@@ -2,6 +2,7 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/fast_features.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
@@ -982,6 +983,8 @@ class RecentPeerCard extends BasePeerCard {
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
+    // FastRustDesk 1.6.0: second screen, remote wake, access records.
+    menuItems.addAll(fastPeerActions(context, peer, tab, menuPadding ?? EdgeInsets.zero));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
@@ -1045,6 +1048,8 @@ class FavoritePeerCard extends BasePeerCard {
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
+    // FastRustDesk 1.6.0: second screen, remote wake, access records.
+    menuItems.addAll(fastPeerActions(context, peer, tab, menuPadding ?? EdgeInsets.zero));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
@@ -1107,6 +1112,8 @@ class DiscoveredPeerCard extends BasePeerCard {
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
+    // FastRustDesk 1.6.0: second screen, remote wake, access records.
+    menuItems.addAll(fastPeerActions(context, peer, tab, menuPadding ?? EdgeInsets.zero));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
@@ -1164,6 +1171,8 @@ class AddressBookPeerCard extends BasePeerCard {
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
+    // FastRustDesk 1.6.0: second screen, remote wake, access records.
+    menuItems.addAll(fastPeerActions(context, peer, tab, menuPadding ?? EdgeInsets.zero));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
@@ -1321,6 +1330,8 @@ class MyGroupPeerCard extends BasePeerCard {
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
+    // FastRustDesk 1.6.0: second screen, remote wake, access records.
+    menuItems.addAll(fastPeerActions(context, peer, tab, menuPadding ?? EdgeInsets.zero));
     // menuItems.add(await _openNewConnInOptAction(peer.id));
     if (!isWeb) {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));

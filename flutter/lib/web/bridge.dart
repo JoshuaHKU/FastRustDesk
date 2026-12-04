@@ -900,6 +900,14 @@ class RustdeskImpl {
     throw UnimplementedError("mainHttpRequest");
   }
 
+  Future<String> mainFastLogin({required String reqJson, dynamic hint}) {
+    throw UnimplementedError("mainFastLogin");
+  }
+
+  String mainGetApiCa({dynamic hint}) {
+    return '';
+  }
+
   Future<String?> mainGetHttpStatus({required String url, dynamic hint}) {
     throw UnimplementedError("mainGetHttpStatus");
   }

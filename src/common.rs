@@ -853,6 +853,30 @@ pub fn whoami_hostname() -> String {
     hostname
 }
 
+/// 110: the option holding the name the user gave this device in Settings ->
+/// General. Our own key on purpose: upstream's `preset-device-name` belongs to
+/// preset (custom-client) configuration and already has other readers.
+pub const OPTION_FAST_DEVICE_NAME: &str = "fast-device-name";
+/// Longest device name kept; FastRDServer 1.9.3 applies the same limit.
+pub const FAST_DEVICE_NAME_MAX: usize = 32;
+
+/// 110: a device name as stored, sent and shown: control characters dropped,
+/// trimmed, at most [`FAST_DEVICE_NAME_MAX`] characters.
+pub fn clean_fast_device_name(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).collect();
+    s.trim()
+        .chars()
+        .take(FAST_DEVICE_NAME_MAX)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// 110: the name this device reports to the server, or "" for "use the hostname".
+pub fn fast_device_name() -> String {
+    clean_fast_device_name(&Config::get_option(OPTION_FAST_DEVICE_NAME))
+}
+
 #[inline]
 pub fn hostname() -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1119,25 +1143,94 @@ pub fn get_api_server(api: String, custom: String) -> String {
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
+    let s0 = get_custom_rendezvous_server(custom);
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
+        if !lic.api.is_empty() && !is_legacy_api_server(&lic.api, &s0) {
             return lic.api.clone();
         }
     }
-    if !api.is_empty() {
+    if !api.is_empty() && !is_legacy_api_server(&api, &s0) {
         return api.to_owned();
     }
-    let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
-        let s = crate::increase_port(&s0, -2);
-        if s == s0 {
-            return format!("http://{}:{}", s, config::RENDEZVOUS_PORT - 2);
-        } else {
-            return format!("http://{}", s);
-        }
+        return derive_api_server(&s0);
     }
     "https://admin.rustdesk.com".to_owned()
+}
+
+/// FastRustDesk 1.8 (D01): HTTPS API on rendezvous port + 4.
+fn derive_api_server(rendezvous: &str) -> String {
+    let s = crate::increase_port(rendezvous, 4);
+    if s == rendezvous {
+        format!("https://{}:{}", s, config::RENDEZVOUS_PORT + 4)
+    } else {
+        format!("https://{}", s)
+    }
+}
+
+/// The plain-HTTP address 1.7 derived (port - 2). Written back as an explicit
+/// `api-server` by older installers, so it must not pin a device to plain HTTP.
+fn legacy_api_server(rendezvous: &str) -> String {
+    let s = crate::increase_port(rendezvous, -2);
+    if s == rendezvous {
+        format!("http://{}:{}", s, config::RENDEZVOUS_PORT - 2)
+    } else {
+        format!("http://{}", s)
+    }
+}
+
+fn is_legacy_api_server(api: &str, rendezvous: &str) -> bool {
+    if rendezvous.is_empty() {
+        return false;
+    }
+    let legacy = api
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(&legacy_api_server(rendezvous));
+    if legacy {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            log::info!("explicit api-server is the legacy plain-HTTP default, using HTTPS instead")
+        });
+    }
+    legacy
+}
+
+fn same_origin_prefix(url: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    let (Ok(u), Ok(b)) = (url::Url::parse(url), url::Url::parse(base)) else {
+        return false;
+    };
+    u.scheme() == b.scheme()
+        && u.host_str().map(|h| h.to_ascii_lowercase())
+            == b.host_str().map(|h| h.to_ascii_lowercase())
+        && u.port_or_known_default() == b.port_or_known_default()
+        && {
+            // Path-boundary match: base "/sub" covers "/sub" and "/sub/x", not "/subway".
+            let bp = b.path().trim_end_matches('/');
+            let up = u.path();
+            up == bp || up.starts_with(&format!("{bp}/"))
+        }
+}
+
+/// FastRustDesk 1.8 (D01): is `url` under the account API base? Such requests
+/// go through `hbbs_http::create_api_client_async` only: verified TLS, no
+/// downgrade, no TCP-proxy fallback. Checks both the service-side and the UI-side
+/// view of the options, since only one of them is populated per process.
+pub fn is_api_url(url: &str) -> bool {
+    let bases = [
+        get_api_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+        ),
+        ui_get_api_server(),
+    ];
+    bases
+        .iter()
+        .any(|b| !is_public(b) && same_origin_prefix(url, b))
 }
 
 #[inline]
@@ -1453,6 +1546,9 @@ where
 /// - 4xx responses are returned as-is (server is reachable, business logic error).
 /// - If fallback also fails, returns the original HTTP result (text or error).
 pub async fn post_request(url: String, body: String, header: &str) -> ResultType<String> {
+    if is_api_url(&url) {
+        return post_request_api(&url, body, header).await.map(|(_, t)| t);
+    }
     with_tcp_proxy_fallback(
         &url,
         "POST",
@@ -1487,6 +1583,9 @@ pub async fn post_request_with_status(
     body: String,
     header: &str,
 ) -> ResultType<(u16, String)> {
+    if is_api_url(&url) {
+        return post_request_api(&url, body, header).await;
+    }
     if should_use_raw_tcp_for_api(&url) {
         return post_request_via_tcp_proxy_status(&url, &body, header).await;
     }
@@ -1597,6 +1696,65 @@ async fn post_request_(
             }
         }
     }
+}
+
+/// D01: POST to the account API over the strict client only.
+async fn post_request_api(url: &str, body: String, header: &str) -> ResultType<(u16, String)> {
+    let mut req = crate::hbbs_http::create_api_client_async(url)?.post(url);
+    let mut has_content_type = false;
+    if let Some((k, v)) = header.split_once(": ") {
+        has_content_type = k.eq_ignore_ascii_case("Content-Type");
+        req = req.header(k, v);
+    }
+    if !has_content_type {
+        req = req.header("Content-Type", "application/json");
+    }
+    let resp = req
+        .body(body)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.text().await?))
+}
+
+/// D01: `mainHttpRequest` for the account API, strict client only. Same JSON
+/// shape as `http_request_http`.
+async fn http_request_api(
+    url: &str,
+    method: &str,
+    body: Option<String>,
+    header: &str,
+) -> ResultType<String> {
+    let client = crate::hbbs_http::create_api_client_async(url)?;
+    let mut req = match method.to_ascii_lowercase().as_str() {
+        "get" => client.get(url),
+        "post" => client.post(url),
+        "put" => client.put(url),
+        "delete" => client.delete(url),
+        _ => bail!("The HTTP request method is not supported!"),
+    };
+    for entry in parse_json_header_entries(header)? {
+        req = req.header(entry.name, entry.value);
+    }
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+    let response = req
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await?;
+    let mut response_headers = Map::new();
+    for (key, value) in response.headers() {
+        response_headers.insert(key.to_string(), json!(value.to_str().unwrap_or("")));
+    }
+    let status_code = response.status().as_u16();
+    let response_body = response.text().await?;
+    let mut result = Map::new();
+    result.insert("status_code".to_string(), json!(status_code));
+    result.insert("headers".to_string(), Value::Object(response_headers));
+    result.insert("body".to_string(), json!(response_body));
+    serde_json::to_string(&result).map_err(|e| anyhow!("Failed to serialize response: {}", e))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1760,6 +1918,9 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    if is_api_url(&url) {
+        return http_request_api(&url, &method, body, &header).await;
+    }
     with_tcp_proxy_fallback(
         &url,
         &method,
@@ -2749,6 +2910,16 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_device_names_are_cleaned() {
+        assert_eq!(clean_fast_device_name("  书房 Mac\u{0007}mini\n "), "书房 Macmini");
+        assert_eq!(
+            clean_fast_device_name(&"名".repeat(40)).chars().count(),
+            FAST_DEVICE_NAME_MAX
+        );
+        assert_eq!(clean_fast_device_name("  "), "");
+    }
     use hbb_common::tokio::{
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
@@ -3152,5 +3323,90 @@ mod tests {
         let combined_mask = MOUSE_TYPE_DOWN | ((MOUSE_BUTTON_LEFT | MOUSE_BUTTON_RIGHT) << 3);
         assert_eq!(combined_mask & MOUSE_TYPE_MASK, MOUSE_TYPE_DOWN);
         assert_eq!(combined_mask >> 3, MOUSE_BUTTON_LEFT | MOUSE_BUTTON_RIGHT);
+    }
+
+    #[test]
+    fn fast_api_base_derivation() {
+        assert_eq!(
+            derive_api_server("rs.example:41116"),
+            "https://rs.example:41120"
+        );
+        assert_eq!(
+            derive_api_server("rs.example"),
+            format!("https://rs.example:{}", RENDEZVOUS_PORT + 4)
+        );
+        assert_eq!(
+            derive_api_server("[2001:db8::1]:41116"),
+            "https://[2001:db8::1]:41120"
+        );
+        assert_eq!(
+            legacy_api_server("rs.example:41116"),
+            "http://rs.example:41114"
+        );
+    }
+
+    #[test]
+    fn fast_legacy_api_server_is_ignored() {
+        let rs = "rs.example:41116";
+        assert!(is_legacy_api_server("http://rs.example:41114", rs));
+        assert!(is_legacy_api_server("http://RS.example:41114/", rs));
+        assert!(!is_legacy_api_server("https://rs.example:41114", rs));
+        assert!(!is_legacy_api_server("http://other.example:41114", rs));
+        assert!(!is_legacy_api_server("http://rs.example:41114", ""));
+        assert_eq!(
+            get_api_server_("http://rs.example:41114".to_owned(), rs.to_owned()),
+            "https://rs.example:41120"
+        );
+        assert_eq!(
+            get_api_server_("https://api.example".to_owned(), rs.to_owned()),
+            "https://api.example"
+        );
+        assert_eq!(
+            get_api_server_("".to_owned(), rs.to_owned()),
+            "https://rs.example:41120"
+        );
+    }
+
+    #[test]
+    fn fast_api_url_matching() {
+        let base = "https://rs.example:41120";
+        assert!(same_origin_prefix(
+            "https://rs.example:41120/api/login",
+            base
+        ));
+        assert!(same_origin_prefix(
+            "https://RS.EXAMPLE:41120/api/fast/caps",
+            base
+        ));
+        assert!(!same_origin_prefix(
+            "http://rs.example:41120/api/login",
+            base
+        ));
+        assert!(!same_origin_prefix(
+            "https://rs.example:41114/api/login",
+            base
+        ));
+        assert!(!same_origin_prefix(
+            "https://evil.example:41120/api/login",
+            base
+        ));
+        assert!(!same_origin_prefix(
+            "https://rs.example:41120/api/login",
+            ""
+        ));
+        assert!(same_origin_prefix(
+            "https://api.example/api/x",
+            "https://api.example:443"
+        ));
+        assert!(same_origin_prefix("https://h/sub/api/x", "https://h/sub/"));
+        assert!(!same_origin_prefix(
+            "https://h/subway/api/x",
+            "https://h/sub"
+        ));
+        assert!(same_origin_prefix("https://h/sub", "https://h/sub/"));
+        assert!(!same_origin_prefix(
+            "https://h/other/api/x",
+            "https://h/sub"
+        ));
     }
 }

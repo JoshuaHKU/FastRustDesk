@@ -94,6 +94,9 @@ pub struct ConnectionMeta {
     /// 它随 PunchHole / FetchLocalAddr / RequestRelay 到达，和
     /// `controlled_context` 走同一条路。
     pub same_account: bool,
+    /// 1.9 P1-f: the session came in over a routed private path (VPN) from
+    /// this public address; see `fast_candidates::on_capture_downscale`.
+    pub fast_routed_peer: Option<std::net::IpAddr>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -331,30 +334,29 @@ async fn create_relay_connection_(
 ) -> ResultType<()> {
     let target = socket_client::ipv4_to_ipv6(crate::check_port(relay_server, RELAY_PORT), ipv4);
     // LOCAL FORK (fast.6): optional smaller TCP segments on the relay data
-    // connection only. See connect_relay_with_mss.
-    #[cfg(unix)]
-    let mss_stream = match relay_mss() {
-        Some(mss) if !hbb_common::config::use_ws() && !Config::is_proxy() => {
-            match connect_relay_with_mss(&target, mss).await {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    log::warn!(
+    // connection only. See connect_relay_with_mss. Inside the future so that
+    // it runs concurrently with the KCP attempt (1.9, P1-c).
+    let tcp_target = target.clone();
+    let tcp = async move {
+        #[cfg(unix)]
+        if let Some(mss) = relay_mss() {
+            if !hbb_common::config::use_ws() && !Config::is_proxy() {
+                match connect_relay_with_mss(&tcp_target, mss).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => log::warn!(
                         "relay connect with mss {} failed ({}), falling back",
                         mss,
                         e
-                    );
-                    None
+                    ),
                 }
             }
         }
-        _ => None,
+        socket_client::connect_tcp(tcp_target, CONNECT_TIMEOUT).await
     };
-    #[cfg(not(unix))]
-    let mss_stream: Option<Stream> = None;
-    let mut stream = match mss_stream {
-        Some(s) => s,
-        None => socket_client::connect_tcp(target, CONNECT_TIMEOUT).await?,
-    };
+    // 1.9 (P1-c): the relay leg over KCP when the relay answers over UDP.
+    // `_kcp` keeps that endpoint alive until the session ends below.
+    let (mut stream, _kcp, typ) = crate::fast_relay::connect_best(&target, tcp).await?;
+    log::info!("relay leg: {}", typ);
     let mut msg_out = RendezvousMessage::new();
     let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {

@@ -336,11 +336,22 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let frame_size = {
+                                let lc = self.handler.lc.read().unwrap();
+                                let mut v: Vec<_> = lc.fast_frame_size.iter().collect();
+                                v.sort_by_key(|x| *x.0);
+                                let s: Vec<String> = v
+                                    .iter()
+                                    .map(|(d, (w, h))| format!("{d}:{w}x{h}"))
+                                    .collect();
+                                if s.is_empty() { None } else { Some(s.join(" ")) }
+                            };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
                                 chroma,
                                 codec_format,
+                                frame_size,
                                 ..Default::default()
                             });
                         }
@@ -1972,6 +1983,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.handler.cancel_msgbox("wait-uac");
                             self.handler
                                 .msgbox("elevation-error", "Elevation Error", &err, "");
+                        }
+                    }
+                    // FastRustDesk 1.6.0: answer to a secure restart. On success the
+                    // peer restarts in a moment; marking the session as restarting
+                    // routes the coming disconnect into the auto-reconnect flow.
+                    // 1.8 (D08): the dialog polls the outcome (session_get_common).
+                    Some(misc::Union::FastAuthRestartResult(r)) => {
+                        let mut lc = self.handler.lc.write().unwrap();
+                        if r.ok {
+                            lc.mark_restarting_remote_device();
+                            lc.fast_auth_restart_state = "accepted".to_owned();
+                        } else {
+                            lc.fast_auth_restart_state = format!("failed:{}", r.error);
                         }
                     }
                     Some(misc::Union::PortableServiceRunning(b)) => {

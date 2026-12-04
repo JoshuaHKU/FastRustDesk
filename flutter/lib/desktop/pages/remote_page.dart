@@ -1175,7 +1175,8 @@ class _ImagePaintState extends State<ImagePaint> {
       ImageModel m, Size imageSize, double s) {
     return CustomPaint(
       size: imageSize,
-      painter: ImagePainter(image: m.image, x: 0, y: 0, scale: s),
+      painter: ImagePainter(
+          image: m.image, x: 0, y: 0, scale: s, dstSize: m.displaySize),
     );
   }
 
@@ -1194,7 +1195,8 @@ class _ImagePaintState extends State<ImagePaint> {
           image: m.image,
           x: c.x / sizeScale,
           y: c.y / sizeScale,
-          scale: sizeScale),
+          scale: sizeScale,
+          dstSize: m.displaySize),
     );
   }
 

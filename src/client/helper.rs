@@ -13,6 +13,8 @@ pub struct QualityStatus {
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    /// 1.9 b107: received frame size, e.g. "960x540" (see `fast_frame_size`).
+    pub frame_size: Option<String>,
 }
 
 #[inline]

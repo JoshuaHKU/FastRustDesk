@@ -7278,7 +7278,7 @@ dependencies = [
 
 [[package]]
 name = "rustdesk"
-version = "1.5.0"
+version = "1.9.0"
 dependencies = [
  "android-wakelock",
  "android_logger",
@@ -7339,6 +7339,7 @@ dependencies = [
  "os-version",
  "pam",
  "parity-tokio-ipc",
+ "parking_lot",
  "percent-encoding",
  "piet",
  "piet-coregraphics",
@@ -7387,12 +7388,13 @@ dependencies = [
  "wol-rs",
  "x11-clipboard 0.8.1",
  "x11rb 0.12.0",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "rustdesk-portable-packer"
-version = "1.5.0"
+version = "1.9.0"
 dependencies = [
  "brotli",
  "dirs 5.0.1",

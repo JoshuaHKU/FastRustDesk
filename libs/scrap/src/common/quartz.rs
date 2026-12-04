@@ -55,6 +55,16 @@ impl Capturer {
 
 impl crate::TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout_ms: std::time::Duration) -> io::Result<Frame<'a>> {
+        // FastRustDesk 1.6.0: the privacy notice window was added to (or removed
+        // from) the exclusion list after this stream started. Report it like a
+        // stopped stream so the caller rebuilds the capturer with the new filter;
+        // otherwise a black -> notice switch kept capturing the notice window.
+        if self.inner.excluded_changed() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "excluded windows changed",
+            ));
+        }
         match self.frame.try_lock() {
             Ok(mut handle) => {
                 let mut frame = None;

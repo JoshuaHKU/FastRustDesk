@@ -419,6 +419,8 @@ pub fn core_main() -> Option<Vec<String>> {
                 let handler = std::thread::spawn(move || crate::start_server(true, false));
                 // FastRustDesk: virtual displays live in this process (FastRustDesk.md 8.5).
                 crate::vdisplay::init();
+                // 1.8 (D16): FileVault state for the login path, kept warm here.
+                crate::fast_restart::start_filevault_refresher();
                 crate::tray::start_tray();
                 // The tray normally never returns. If it failed (e.g. no menu bar in a
                 // LoginWindow session), keep the main thread pumping NSEvents anyway:

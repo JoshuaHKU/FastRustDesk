@@ -421,6 +421,9 @@ impl Client {
         let my_nat_type = crate::get_nat_type(100).await;
         let mut is_local = false;
         let mut feedback = 0;
+        // FastRustDesk 1.9 (P0-1).
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        let mut candidate_secret: Vec<u8> = Vec::new();
         use hbb_common::protobuf::Enum;
         let nat_type = if interface.is_force_relay() {
             NatType::SYMMETRIC
@@ -494,10 +497,15 @@ impl Client {
             // 是则在转发给被控端的 PunchHole 上置 same_account，被控端免密放行。
             // 注意这和上面的 `token` 不是一回事 —— 那个是 Pro 的 access token，
             // 开源服务端根本不读，带上它反而会触发做不到的 KeyExchange 握手。
-            account_token: LocalConfig::get_option("access_token"),
+            // Filled per attempt below.
+            account_token: String::new(),
             ..Default::default()
         });
         for i in 1..=3 {
+            // D19 step 2: a proof is single-use, so each attempt gets its own.
+            if let Some(rendezvous_message::Union::PunchHoleRequest(ph)) = msg_out.union.as_mut() {
+                ph.account_token = crate::hbbs_http::fast_auth::rdv_credential(&peer);
+            }
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
@@ -534,6 +542,13 @@ impl Client {
                         } else {
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
+                            // FastRustDesk 1.9 (P0-1): private addresses the peer
+                            // is also listening on (server-filtered, re-checked).
+                            candidates = crate::fast_candidates::from_response(
+                                &ph.fast_candidates,
+                                &ph.fast_candidate_secret,
+                            );
+                            candidate_secret = ph.fast_candidate_secret.to_vec();
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
@@ -577,6 +592,32 @@ impl Client {
                             }
                         }
                         signed_id_pk = rr.pk().into();
+                        // FastRustDesk 1.9 (P0-1): a private path, if the peer
+                        // offered one, races the relay.
+                        let rr_candidates = crate::fast_candidates::from_response(
+                            &rr.fast_candidates,
+                            &rr.fast_candidate_secret,
+                        );
+                        if !rr_candidates.is_empty() {
+                            log::info!(
+                                "relay offered with {} private candidate(s): {:?}",
+                                rr_candidates.len(),
+                                rr_candidates
+                            );
+                        }
+                        // 1.9 P1-f: no candidate on one of our own subnets
+                        // means the private path is routed (a VPN).
+                        let routed = !rr_candidates
+                            .iter()
+                            .any(|c| crate::fast_candidates::on_link(c.ip()));
+                        let mut candidate_futures = Vec::new();
+                        for c in rr_candidates {
+                            let secret = rr.fast_candidate_secret.to_vec();
+                            candidate_futures.push(
+                                async move { crate::fast_candidates::connect_best(c, secret).await }
+                                .boxed(),
+                            );
+                        }
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -587,15 +628,22 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
-                                Ok((conn, None, if use_ws() { "WebSocket" } else { "Relay" }))
+                                let (conn, kcp, typ) = fut.await?;
+                                Ok((conn, kcp, if use_ws() { "WebSocket" } else { typ }))
                             }
                             .boxed(),
                         );
-                        // Run all connection attempts concurrently, return the first successful one
-                        let (conn, kcp, typ) = match select_ok(connect_futures).await {
-                            Ok(conn) => (Ok(conn.0 .0), conn.0 .1, conn.0 .2),
-
+                        // Run all connection attempts concurrently; a private
+                        // candidate is preferred over the relay (1.9, P0-1).
+                        let (conn, kcp, typ) = match crate::fast_candidates::choose_path(
+                            candidate_futures,
+                            connect_futures,
+                            std::time::Duration::from_millis(crate::fast_candidates::PREFER_GRACE_MS),
+                            routed,
+                        )
+                        .await
+                        {
+                            Ok(conn) => (Ok(conn.0), conn.1, conn.2),
                             Err(e) => (Err(e), None, ""),
                         };
                         let mut conn = conn?;
@@ -604,7 +652,7 @@ impl Client {
                         let pk =
                             Self::secure_connection(&peer, signed_id_pk, &key, &mut conn).await?;
                         return Ok((
-                            (conn, typ == "IPv6", pk, kcp, typ),
+                            (conn, typ == "IPv6" || typ == "LAN" || typ == "LAN-UDP", pk, kcp, typ),
                             (feedback, rendezvous_server),
                             false,
                         ));
@@ -650,6 +698,8 @@ impl Client {
                 udp.0,
                 ipv6.0,
                 punch_type,
+                candidates,
+                candidate_secret,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -676,6 +726,8 @@ impl Client {
         udp_socket_nat: Option<Arc<UdpSocket>>,
         udp_socket_v6: Option<Arc<UdpSocket>>,
         punch_type: &str,
+        candidates: Vec<SocketAddr>,
+        candidate_secret: Vec<u8>,
     ) -> ResultType<(
         Stream,
         bool,
@@ -733,8 +785,21 @@ impl Client {
         if let Some(udp_socket_v6) = udp_socket_v6 {
             connect_futures.push(udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).boxed());
         }
+        // FastRustDesk 1.9 (P0-1): the peer's private addresses race the rest;
+        // over a VPN or between exits of one network the first to answer is
+        // usually one of these (no relay, no public detour).
+        if !candidates.is_empty() {
+            log::info!("trying {} private candidate(s): {:?}", candidates.len(), candidates);
+        }
+        for c in candidates {
+            let secret = candidate_secret.clone();
+            connect_futures.push(
+                async move { crate::fast_candidates::connect_best(c, secret).await }
+                .boxed(),
+            );
+        }
         // Run all connection attempts concurrently, return the first successful one
-        let (mut conn, kcp, mut typ) = match select_ok(connect_futures).await {
+        let (mut conn, mut kcp, mut typ) = match select_ok(connect_futures).await {
             Ok(conn) => (Ok(conn.0 .0), conn.0 .1, conn.0 .2),
             Err(e) => (Err(e), None, ""),
         };
@@ -743,7 +808,7 @@ impl Client {
         if interface.is_force_relay() || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
+                match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
@@ -753,13 +818,19 @@ impl Client {
                     conn_type,
                     &switch_code,
                 )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                .await
+                {
+                    Ok((c, k, t)) => {
+                        conn = Ok(c);
+                        kcp = k;
+                        typ = t;
+                    }
+                    Err(e) => {
+                        // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                        interface.update_direct(Some(false));
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
                 }
-                typ = "Relay";
                 direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
@@ -873,7 +944,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<Stream> {
+    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -907,7 +978,7 @@ impl Client {
                 secure,
                 switch_code: switch_code.to_owned(),
                 // 见上：打洞失败改走中继时，同组判定同样要成立
-                account_token: LocalConfig::get_option("access_token"),
+                account_token: crate::hbbs_http::fast_auth::rdv_credential(peer),
                 ..Default::default()
             });
             socket.send(&msg_out).await?;
@@ -938,13 +1009,17 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
-    ) -> ResultType<Stream> {
-        let mut conn = connect_tcp(
-            ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4),
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to relay server")?;
+    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+        let target = ipv4_to_ipv6(check_port(relay_server, RELAY_PORT), ipv4);
+        let tcp_target = target.clone();
+        // 1.9 (P1-c): KCP to the relay if it answers over UDP; nothing is
+        // sent until the transport is chosen.
+        let (mut conn, kcp, typ) = crate::fast_relay::connect_best(&target, async move {
+            connect_tcp(tcp_target, CONNECT_TIMEOUT)
+                .await
+                .with_context(|| "Failed to connect to relay server")
+        })
+        .await?;
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
@@ -954,7 +1029,7 @@ impl Client {
             ..Default::default()
         });
         conn.send(&msg_out).await?;
-        Ok(conn)
+        Ok((conn, kcp, typ))
     }
 
     #[inline]
@@ -1781,6 +1856,10 @@ struct ConnToken {
     session_id: u64,
 }
 
+/// 1.9 b107: per-peer toggle "keep resolution": the host must not lower its
+/// capture resolution on a slow link (it lowers the frame rate instead).
+pub const FAST_KEEP_RESOLUTION: &str = "fast-keep-resolution";
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
@@ -1800,6 +1879,9 @@ pub struct LoginConfigHandler {
     // Start time of the restart grace window. On Windows the peer may briefly
     // reconnect before the real reboot disconnect.
     restart_remote_device_at: Option<Instant>,
+    /// FastRustDesk 1.8 (D08): "" | "pending" | "accepted" | "failed:<code>",
+    /// polled by the restart dialog.
+    pub fast_auth_restart_state: String,
     pub force_relay: bool,
     pub direct: Option<bool>,
     pub received: bool,
@@ -1811,6 +1893,12 @@ pub struct LoginConfigHandler {
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
     pub last_auto_fps: Option<usize>,
+    /// 1.9 b107: size of the frames actually received per display (smaller
+    /// than the display while the host lowers its capture resolution); shown
+    /// in the quality monitor and the resolution menu.
+    pub fast_frame_size: HashMap<usize, (usize, usize)>,
+    /// 1.9 b108: last `fast_view_size` sent (0 = never).
+    pub fast_view_size: i32,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
@@ -2235,6 +2323,15 @@ impl LoginConfigHandler {
                     option.show_my_cursor = BoolOption::No.into();
                 }
             }
+        } else if name == FAST_KEEP_RESOLUTION {
+            // 1.9 b107: stored like a generic toggle, but sent to the host.
+            let on = !config.options.get(&name).map(|v| !v.is_empty()).unwrap_or(false);
+            if on {
+                config.options.insert(name.clone(), "Y".to_owned());
+            } else {
+                config.options.remove(&name);
+            }
+            option.fast_keep_resolution = if on { BoolOption::Yes } else { BoolOption::No }.into();
         } else if name == "show-my-cursor" {
             config.show_my_cursor.v = !config.show_my_cursor.v;
             option.show_my_cursor = if config.show_my_cursor.v {
@@ -2355,6 +2452,12 @@ impl LoginConfigHandler {
         }
         if view_only || self.get_toggle_option("disable-clipboard") {
             msg.disable_clipboard = BoolOption::Yes.into();
+        }
+        if self.get_toggle_option(FAST_KEEP_RESOLUTION) {
+            msg.fast_keep_resolution = BoolOption::Yes.into();
+        }
+        if self.fast_view_size > 0 {
+            msg.fast_view_size = self.fast_view_size;
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
         Some(msg)
@@ -2807,7 +2910,26 @@ impl LoginConfigHandler {
         // FastRustDesk: tell a macOS peer our display size, so a virtual display
         // it creates for this session matches it (decision 3).
         if self.conn_type == ConnType::DEFAULT_CONN {
-            if let Some(cdi) = fast_client_display_info() {
+            if let Some(mut cdi) = fast_client_display_info() {
+                // FastRustDesk 1.6.0: "connect as second screen" (design 7.4). The
+                // peer card writes `<placement>|<unix secs>|<allow input>` just
+                // before connecting; only a fresh value counts, so a leftover can
+                // never turn a later ordinary connection into a second screen.
+                //
+                // Read it from disk, not from `self.config`: a session window that
+                // is reused for the next connection keeps the copy it loaded first,
+                // which never sees the request written just before connecting
+                // (seen 2026-11-30: the second attempt silently connected normally).
+                let req = PeerConfig::load(&self.id)
+                    .options
+                    .get("fast-second-screen")
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(placement) = fast_second_screen_request(&req) {
+                    cdi.second_screen = true;
+                    cdi.placement = placement;
+                    log::info!("connecting as a second screen, placement {}", placement);
+                }
                 log::info!(
                     "client display {}x{} @{:.2}",
                     cdi.width,
@@ -2949,6 +3071,7 @@ pub fn start_video_thread<F, T>(
 {
     let mut video_callback = video_callback;
     let mut last_chroma = None;
+    let mut last_frame_size: Option<(usize, usize)> = None;
     let is_view_camera = session.is_view_camera();
 
     std::thread::spawn(move || {
@@ -3008,6 +3131,21 @@ pub fn start_video_thread<F, T>(
                                         handler.texture.texture,
                                         pixelbuffer,
                                     );
+                                    // 1.9 b107: remember the received size.
+                                    let size = if pixelbuffer {
+                                        (handler.rgb.w, handler.rgb.h)
+                                    } else {
+                                        (handler.texture.w, handler.texture.h)
+                                    };
+                                    if size.0 > 0 && last_frame_size != Some(size) {
+                                        last_frame_size = Some(size);
+                                        session
+                                            .lc
+                                            .write()
+                                            .unwrap()
+                                            .fast_frame_size
+                                            .insert(display, size);
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4296,7 +4434,9 @@ pub mod peer_online {
             // Config::get_option 读的是 <APP_NAME>2.toml，是另一个文件。
             // 读错存储的后果是这里永远拿到空串，设备从来没绑定过账号，
             // 分组过滤形同虚设(服务端日志里一直是 "N peers (all)")。
-            account_token: hbb_common::config::LocalConfig::get_option("access_token"),
+            account_token: crate::hbbs_http::fast_auth::rdv_credential(
+                crate::hbbs_http::fast_auth::LIST_TARGET,
+            ),
             ..Default::default()
         });
 
@@ -4311,6 +4451,10 @@ pub mod peer_online {
             };
             match msg_in.union {
                 Some(rendezvous_message::Union::ListPeersResponse(resp)) => {
+                    if resp.error == "login_required" {
+                        // D05: the UI shows a login prompt for this exact string.
+                        bail!("login_required");
+                    }
                     if !resp.error.is_empty() {
                         bail!("server refused device list: {}", resp.error);
                     }
@@ -4470,6 +4614,22 @@ async fn udp_nat_connect(
 }
 
 /// FastRustDesk: this machine's main display as logical points plus backing scale,
+/// FastRustDesk 1.6.0: placement from a fresh `fast-second-screen` peer option.
+pub fn fast_second_screen_request(v: &str) -> Option<i32> {
+    let mut it = v.split('|');
+    let placement: i32 = it.next()?.trim().parse().ok()?;
+    let ts: i64 = it.next()?.trim().parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    if (0..=3).contains(&placement) && (now - ts).abs() <= 60 {
+        Some(placement)
+    } else {
+        None
+    }
+}
+
 /// sent in `LoginRequest.fast_client_display`.
 #[cfg(target_os = "macos")]
 fn fast_client_display_info() -> Option<ClientDisplayInfo> {

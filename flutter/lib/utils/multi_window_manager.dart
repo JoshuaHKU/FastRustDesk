@@ -8,6 +8,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -39,6 +40,21 @@ extension Index on int {
       default:
         return WindowType.Unknown;
     }
+  }
+}
+
+/// FastRustDesk: true when [id] (spaces / relay suffix ignored) is this device.
+Future<bool> isOwnId(String id) async {
+  var peer = id.replaceAll(' ', '').trim();
+  final at = peer.indexOf('@');
+  if (at >= 0) peer = peer.substring(0, at);
+  if (peer.endsWith('/r')) peer = peer.substring(0, peer.length - 2);
+  if (peer.isEmpty) return false;
+  try {
+    final mine = (await bind.mainGetMyId()).replaceAll(' ', '').trim();
+    return mine.isNotEmpty && mine == peer;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -231,6 +247,13 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     String? connToken,
   }) async {
+    // FastRustDesk: connecting to this machine's own ID makes the session
+    // capture the window that shows it and keeps opening windows. Every
+    // connect path (ID box, peer cards, URI / --connect) comes through here.
+    if (await isOwnId(remoteId)) {
+      showToast(translate('fast_err_self_connect'));
+      return MultiWindowCallResult(kInvalidWindowId, null);
+    }
     var params = {
       "type": type.index,
       "id": remoteId,

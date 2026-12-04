@@ -257,6 +257,7 @@ fn create_http_client_with_url_(
     client
 }
 
+#[allow(dead_code)] // 1.8: the account API uses create_api_client_async
 pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
@@ -388,4 +389,99 @@ async fn create_http_client_async_with_url_(
         );
     }
     client
+}
+
+/// FastRustDesk 1.8 (D01): PEM of the private CA the account API is signed by,
+/// compiled in from `FAST_API_CA`. Empty means the public roots are used.
+pub fn api_ca_pem() -> &'static str {
+    option_env!("FAST_API_CA").unwrap_or("").trim()
+}
+
+fn api_proxy(conf: &Socks5Server) -> ResultType<reqwest::Proxy> {
+    let proxy = Proxy::from_conf(conf, None)?;
+    let mut p = match &proxy.intercept {
+        ProxyScheme::Http { host, .. } => reqwest::Proxy::all(format!("http://{}", host))?,
+        ProxyScheme::Https { host, .. } => reqwest::Proxy::all(format!("https://{}", host))?,
+        ProxyScheme::Socks5 { addr, .. } => reqwest::Proxy::all(format!("socks5://{}", addr))?,
+    };
+    if let Some(auth) = proxy.intercept.maybe_auth() {
+        if !auth.username().is_empty() && !auth.password().is_empty() {
+            p = p.basic_auth(auth.username(), auth.password());
+        }
+    }
+    Ok(p)
+}
+
+// D01: one fixed TLS setup for the account API. Unlike the clients above there is
+// no probe, no cached TLS type, no invalid-cert or native-tls retry, and errors
+// are returned instead of falling back to a default client.
+macro_rules! build_api_client {
+    ($builder:expr, $url:expr, $ca:expr) => {{
+        let https = url::Url::parse($url)?.scheme() == "https";
+        let mut b = $builder.no_proxy().https_only(https);
+        let ca: &str = $ca;
+        if !ca.is_empty() {
+            b = b
+                .use_rustls_tls()
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?);
+        } else {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                b = b.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                b = b.use_rustls_tls();
+            }
+        }
+        if let Some(conf) = Config::get_socks() {
+            b = b.proxy(api_proxy(&conf)?);
+        }
+        b.build()?
+    }};
+}
+
+/// Client for a URL under the account API base (see `crate::common::is_api_url`).
+pub fn create_api_client_async(url: &str) -> ResultType<AsyncClient> {
+    Ok(build_api_client!(AsyncClient::builder(), url, api_ca_pem()))
+}
+
+pub fn create_api_client(url: &str) -> ResultType<SyncClient> {
+    Ok(build_api_client!(SyncClient::builder(), url, api_ca_pem()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Throwaway self-signed test CA, not used anywhere else.
+    const TEST_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBeDCCAR+gAwIBAgIUXJQ59fdE/QoRYrZGzuHal1rMMTgwCgYIKoZIzj0EAwIw
+EjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMDEwMTUzMTVaFw0zNjExMjgwMTUz
+MTVaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+AATkiTeJugtOeheJRxmQdASifzGEa7YmBCEv2dH34/T45CUMi9K4+BP41dkdan1K
+w2GS6AOrQe1zdxUys5M6NymVo1MwUTAdBgNVHQ4EFgQUWCOuLt/PIz6LSpZ/XzDL
+VPQhFhswHwYDVR0jBBgwFoAUWCOuLt/PIz6LSpZ/XzDLVPQhFhswDwYDVR0TAQH/
+BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBnE7Bdi7tExs5g3RLtxAuMf+pzTfSr
+dC0dZq7MHzxzIwIgXd8mSYATJ19Ap0W3iXQ087KMMN1T1bPt3BLi71+njV4=
+-----END CERTIFICATE-----
+";
+
+    fn build(url: &str, ca: &str) -> ResultType<AsyncClient> {
+        Ok(build_api_client!(AsyncClient::builder(), url, ca))
+    }
+
+    #[test]
+    fn api_client_construction() {
+        assert!(build("https://rs.example:41120/api/login", "").is_ok());
+        assert!(build("https://rs.example:41120/api/login", TEST_CA).is_ok());
+        assert!(build("not a url", "").is_err());
+        // A broken compiled-in CA must fail loudly, not fall back to public roots.
+        assert!(build(
+            "https://rs.example:41120/",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        )
+        .is_err());
+    }
 }

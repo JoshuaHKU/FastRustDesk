@@ -4,6 +4,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:http/http.dart' as http;
 import '../models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
+import 'api_client_stub.dart' if (dart.library.io) 'api_client_io.dart';
 export 'package:http/http.dart' show Response;
 
 enum HttpMethod { get, post, put, delete }
@@ -57,7 +58,7 @@ class HttpService {
     Map<String, String>? headers,
     dynamic body,
   }) async {
-    final client = http.Client();
+    final client = await _clientFor(url);
     try {
       var response = http.Response('', 400);
 
@@ -89,6 +90,25 @@ class HttpService {
     } finally {
       client.close();
     }
+  }
+
+  /// FastRustDesk 1.8 (D01): requests to the API base trust only the private CA
+  /// when one is compiled in. Never a global HttpOverrides: that would break
+  /// every other HTTPS host.
+  Future<http.Client> _clientFor(Uri url) async {
+    if (!(isWeb || kIsWeb)) {
+      final pem = bind.mainGetApiCa();
+      if (pem.isNotEmpty) {
+        final base = Uri.tryParse(await bind.mainGetApiServer());
+        if (base != null &&
+            base.scheme == url.scheme &&
+            base.host.toLowerCase() == url.host.toLowerCase() &&
+            base.port == url.port) {
+          return createApiClient(pem);
+        }
+      }
+    }
+    return http.Client();
   }
 
   Future<String> _pollForResponse(String url) async {

@@ -562,6 +562,36 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(LoginConfigHandler::refresh()));
     }
 
+    /// 1.9 b108: tell the host how many physical pixels this window gives the
+    /// display (`w << 16 | h`, negative = no limit), so it encodes no larger.
+    /// Kept in `lc` so a reconnect sends it again.
+    pub fn fast_set_view_size(&self, v: i32) {
+        self.lc.write().unwrap().fast_view_size = v;
+        let mut option = OptionMessage::default();
+        option.fast_view_size = v;
+        let mut misc = Misc::new();
+        misc.set_option(option);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
+    /// FastRustDesk 1.6.0: FileVault-aware restart. The credentials go out in the
+    /// encrypted session and are not kept here; the restarting flag is set only
+    /// when the peer confirms (io_loop.rs, FastAuthRestartResult).
+    pub fn fast_auth_restart(&self, username: String, password: String) {
+        self.lc.write().unwrap().fast_auth_restart_state = "pending".to_owned();
+        let mut misc = Misc::new();
+        misc.set_fast_auth_restart(FastAuthRestart {
+            username,
+            password,
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
     pub fn restart_remote_device(&self) {
         let mut lc = self.lc.write().unwrap();
         lc.mark_restarting_remote_device();

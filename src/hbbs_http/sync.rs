@@ -90,11 +90,14 @@ async fn start_hbbs_sync_async() {
     ));
     let mut last_sent: Option<Instant> = None;
     let mut info_uploaded = InfoUploaded::default();
-    let mut sysinfo_ver = "".to_owned();
+    // FastRustDesk 1.6.0: NIC list as last uploaded, so a change re-uploads sysinfo.
+    let mut last_nics = String::new();
+    // 110: re-upload as soon as the device name changes in Settings.
+    let mut last_name: Option<String> = None;
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let url = heartbeat_url();
+                let url = heartbeat_url_async().await;
                 let id = Config::get_id();
                 if url.is_empty() {
                     *PRO.lock().unwrap() = false;
@@ -122,6 +125,27 @@ async fn start_hbbs_sync_async() {
                 // so it may be able to get the username before login.
                 // But strangely, sometimes we can get the username before login,
                 // we may not be able to get the username before login after the next restart.
+                let fast_nics = super::fast_api::collect_nics();
+                {
+                    let nj = json!(fast_nics).to_string();
+                    if nj != last_nics {
+                        if !last_nics.is_empty() {
+                            log::info!("network interfaces changed, re-uploading sysinfo");
+                        }
+                        info_uploaded.uploaded = false;
+                        info_uploaded.last_uploaded = None;
+                        last_nics = nj;
+                    }
+                }
+                let fast_name = crate::common::fast_device_name();
+                if last_name.as_ref() != Some(&fast_name) {
+                    if last_name.is_some() {
+                        log::info!("device name changed, re-uploading sysinfo");
+                    }
+                    info_uploaded.uploaded = false;
+                    info_uploaded.last_uploaded = None;
+                    last_name = Some(fast_name.clone());
+                }
                 let mut v = crate::get_sysinfo();
                 let sys_username = v["username"].as_str().unwrap_or_default().to_string();
                 // Though the username comparison is only necessary on Windows,
@@ -132,6 +156,12 @@ async fn start_hbbs_sync_async() {
                     v["version"] = json!(crate::VERSION);
                     v["id"] = json!(id);
                     v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+                    v["wol_hint"] = super::fast_api::wol_hint(&fast_nics);
+                    v["nics"] = json!(fast_nics);
+                    v["fast_caps"] = json!(super::fast_api::fast_caps());
+                    // 110 (FastRDServer 1.9.3): always sent, empty included, so
+                    // clearing the name in Settings clears it on the server.
+                    v["fast_name"] = json!(fast_name);
                     let ab_name = Config::get_option(keys::OPTION_PRESET_ADDRESS_BOOK_NAME);
                     if !ab_name.is_empty() {
                         v[keys::OPTION_PRESET_ADDRESS_BOOK_NAME] = json!(ab_name);
@@ -177,46 +207,15 @@ async fn start_hbbs_sync_async() {
                         v[keys::OPTION_PRESET_NOTE] = json!(note);
                     }
                     let v = v.to_string();
-                    let mut hash = "".to_owned();
-                    if crate::is_public(&url) {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(url.as_bytes());
-                        hasher.update(&v.as_bytes());
-                        let res = hasher.finalize();
-                        hash = hbb_common::base64::encode(&res[..]);
-                        let old_hash = config::Status::get("sysinfo_hash");
-                        let ver = config::Status::get("sysinfo_ver"); // sysinfo_ver is the version of sysinfo on server's side
-                        if hash == old_hash {
-                            // When the api doesn't exist, Ok("") will be returned in test.
-                            let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
-                                Ok(x)  => {
-                                    sysinfo_ver = x.clone();
-                                    *PRO.lock().unwrap() = true;
-                                    x == ver
-                                }
-                                _ => {
-                                    false // to make sure Pro can be assigned in below post for old
-                                            // hbbs pro not supporting sysinfo_ver, use false for ensuring
-                                }
-                            };
-                            if samever {
-                                info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
-                                log::info!("sysinfo not changed, skip upload");
-                                continue;
-                            }
-                        }
-                    }
-                    match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
+                    // 1.8 (D13): FastRDServer only; the unsigned upstream path is gone.
+                    let posted = super::fast_api::post_signed(&url.replace("heartbeat", "sysinfo"), v)
+                        .await
+                        .map(|r| r.body);
+                    match posted {
                         Ok(x)  => {
                             if x == "SYSINFO_UPDATED" {
                                 info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
                                 log::info!("sysinfo updated");
-                                if !hash.is_empty() {
-                                    config::Status::set("sysinfo_hash", hash);
-                                    config::Status::set("sysinfo_ver", sysinfo_ver.clone());
-                                }
-                                *PRO.lock().unwrap() = true;
                             } else if x == "ID_NOT_FOUND" {
                                 info_uploaded.last_uploaded = None; // next heartbeat will upload sysinfo again
                             } else {
@@ -241,8 +240,54 @@ async fn start_hbbs_sync_async() {
                 }
                 let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
                 v["modified_at"] = json!(modified_at);
-                if let Ok(s) = crate::post_request(url.clone(), v.to_string(), "").await {
+                // 1.8 (D12): binding rides on the signed heartbeat; the server only
+                // applies it when `bind_seq` is newer than the last bind it saw.
+                let (bind_action, bind_seq, account_token) = super::fast_api::heartbeat_bind_fields();
+                if let Some(a) = bind_action {
+                    v["bind_action"] = json!(a);
+                }
+                v["account_token"] = json!(account_token);
+                v["bind_seq"] = json!(bind_seq);
+                let answer = {
+                    // 1.7.0: our build, so the server can offer a newer one.
+                    if super::fast_api::is_fast_url(&url, "update").await {
+                        if let Some(u) = crate::fast_update::heartbeat_field() {
+                            v["fast_update"] = u;
+                        }
+                    }
+                    let results = super::fast_api::take_wake_results();
+                    if !results.is_empty() {
+                        v["wake_results"] = json!(results.clone());
+                    }
+                    match super::fast_api::post_signed(&url, v.to_string()).await {
+                        Ok(r) if r.status == 200 && r.verified => Some(r.body),
+                        Ok(r) => {
+                            if r.status == 200 {
+                                // Unsigned or forged: no command in it is acted on.
+                                log::warn!("heartbeat answer failed server signature check, ignored");
+                            }
+                            super::fast_api::requeue_wake_results(results);
+                            None
+                        }
+                        Err(e) => {
+                            log::debug!("heartbeat failed: {e}");
+                            super::fast_api::requeue_wake_results(results);
+                            None
+                        }
+                    }
+                };
+                if let Some(s) = answer {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        if let Some(cmds) = rsp.remove("wake").and_then(|x| x.as_array().cloned()) {
+                            if !cmds.is_empty() {
+                                super::fast_api::run_wake_commands(cmds);
+                            }
+                        }
+                        // Only verified answers get here (see above).
+                        crate::fast_update::on_heartbeat(rsp.remove("update_hint"), rsp.remove("update"));
+                        if let Some(stored) = rsp.remove("bind_seq_stored").and_then(|x| x.as_u64()) {
+                            super::fast_api::note_bind_stored(stored);
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());
@@ -256,13 +301,14 @@ async fn start_hbbs_sync_async() {
                         if let Some(rsp_modified_at) = rsp.remove("modified_at") {
                             if let Ok(rsp_modified_at) = serde_json::from_value::<i64>(rsp_modified_at) {
                                 if rsp_modified_at != modified_at {
-                                    LocalConfig::set_option("strategy_timestamp".to_string(), rsp_modified_at.to_string());
+                                    LocalConfig::set_option_fresh("strategy_timestamp".to_string(), rsp_modified_at.to_string());
                                 }
                             }
                         }
                         if let Some(strategy) = rsp.remove("strategy") {
-                            if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
+                            if let Ok(mut strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
                                 log::info!("strategy updated");
+                                super::fast_api::filter_remote_options(&mut strategy.config_options);
                                 handle_config_options(strategy.config_options);
                             }
                         }
@@ -273,30 +319,15 @@ async fn start_hbbs_sync_async() {
     }
 }
 
-fn heartbeat_url() -> String {
-    // Only heartbeat to an API server the user actually configured.
-    //
-    // Upstream passes an empty `api-server` straight into get_api_server(), which
-    // then *guesses* one: it takes the rendezvous host and subtracts 2 from the
-    // port, i.e. rd.example.com:21116 -> http://rd.example.com:21114. That address
-    // only exists in RustDesk Server Pro. Against the open-source hbbs there is
-    // nothing on 21114, so every client POSTs and fails on a fixed interval,
-    // forever, filling the log with
-    //   `HTTP POST to http://<host>:21114/api/heartbeat failed or 5xx`.
-    //
-    // A guessed URL is not consent to talk to it. If `api-server` is unset, we have
-    // no API server; the caller already treats an empty string as "skip this tick".
-    // Setting `api-server` explicitly restores the original behaviour for anyone
-    // who does run the Pro server.
-    let api = Config::get_option("api-server");
-    if api.is_empty() {
-        return "".to_owned();
+/// FastRustDesk 1.8 (D13): heartbeat only to a FastRDServer whose signed caps
+/// offer it. No fallback: a failed probe skips the round and is retried when
+/// the negative cache expires (10 min), whatever `api-server` says.
+async fn heartbeat_url_async() -> String {
+    let base = super::fast_api::base_url();
+    match super::fast_api::caps_for(&base).await {
+        Some(c) if c.has("heartbeat") => format!("{base}/api/heartbeat"),
+        _ => "".to_owned(),
     }
-    let url = crate::common::get_api_server(api, Config::get_option("custom-rendezvous-server"));
-    if url.is_empty() || crate::is_public(&url) {
-        return "".to_owned();
-    }
-    format!("{}/api/heartbeat", url)
 }
 
 fn handle_config_options(config_options: HashMap<String, String>) {

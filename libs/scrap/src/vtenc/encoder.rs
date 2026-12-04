@@ -57,6 +57,12 @@ impl VtEncoder {
     }
 
     fn build_session(cfg: &VtEncoderConfig, bitrate_kbps: u32) -> ResultType<CompressionSession> {
+        let session = Self::build_session_(cfg, bitrate_kbps)?;
+        let _ = set_rate_limit(&session, bitrate_kbps);
+        Ok(session)
+    }
+
+    fn build_session_(cfg: &VtEncoderConfig, bitrate_kbps: u32) -> ResultType<CompressionSession> {
         CompressionSession::builder(cfg.width as i32, cfg.height as i32, Codec::HEVC)
             .with_real_time(true)
             // No B-frames: reordering adds latency and delivers frames out of
@@ -200,6 +206,8 @@ impl EncoderApi for VtEncoder {
         if let Err(e) = live {
             log::warn!("live bitrate change refused ({e:?}); rebuilding the session");
             self.session = Self::build_session(&self.config, bitrate)?;
+        } else {
+            let _ = set_rate_limit(&self.session, bitrate);
         }
         self.bitrate = bitrate;
         Ok(())
@@ -228,5 +236,93 @@ impl EncoderApi for VtEncoder {
         // Nothing cached to invalidate: unlike hwcodec there is no probed codec
         // list on disk. Falling back is a matter of the selection logic choosing
         // the RAM encoder next time.
+    }
+}
+
+// ------------------------------------------------------------------ 1.9 (P0-2)
+
+/// The hard ceiling as a multiple of the average target, over `RATE_WINDOW_S`.
+pub const RATE_LIMIT_FACTOR: f64 = 1.5;
+pub const RATE_WINDOW_S: f64 = 1.0;
+
+/// Bytes allowed per window for an average target of `bitrate_kbps`.
+pub fn rate_limit_bytes(bitrate_kbps: u32) -> i64 {
+    (bitrate_kbps as f64 * 1000.0 / 8.0 * RATE_LIMIT_FACTOR * RATE_WINDOW_S) as i64
+}
+
+#[repr(C)]
+struct CFArrayCallBacks {
+    _private: [u8; 0],
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    fn CFArrayCreate(
+        allocator: *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        num_values: isize,
+        callbacks: *const CFArrayCallBacks,
+    ) -> *const std::ffi::c_void;
+}
+
+/// FastRustDesk 1.9 (P0-2): `AverageBitRate` is only a target. Measured on a
+/// 4K desktop at a 3.3 Mbps target, the encoder sent 8.2 Mbps peaks while
+/// windows were dragged, which on a thin link means loss, retransmission and
+/// stalls. `DataRateLimits` is a hard cap that VideoToolbox enforces by raising
+/// the quantizer (and dropping frames if it must). Best effort: logged if the
+/// encoder refuses it.
+fn set_rate_limit(session: &CompressionSession, bitrate_kbps: u32) -> bool {
+    use videotoolbox::ffi;
+    let bytes: i64 = rate_limit_bytes(bitrate_kbps);
+    let secs: f64 = RATE_WINDOW_S;
+    let r = unsafe {
+        let n_bytes = ffi::CFNumberCreate(ffi::kCFAllocatorDefault, 4 /* kCFNumberSInt64Type */, (&bytes as *const i64).cast());
+        let n_secs = ffi::CFNumberCreate(ffi::kCFAllocatorDefault, ffi::kCFNumberFloat64Type, (&secs as *const f64).cast());
+        let values: [*const std::ffi::c_void; 2] = [n_bytes.cast(), n_secs.cast()];
+        let arr = CFArrayCreate(std::ptr::null(), values.as_ptr(), 2, &kCFTypeArrayCallBacks);
+        let r = session.set_property(ffi::kVTCompressionPropertyKey_DataRateLimits, arr.cast());
+        ffi::CFRelease(arr.cast());
+        ffi::CFRelease(n_bytes.cast());
+        ffi::CFRelease(n_secs.cast());
+        r
+    };
+    match r {
+        Ok(_) => {
+            log::debug!("VideoToolbox rate limit {} bytes / {} s", bytes, secs);
+            true
+        }
+        Err(e) => {
+            log::warn!("VideoToolbox refused DataRateLimits ({e:?}); average bitrate only");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn limit_is_one_and_a_half_times_the_target_per_second() {
+        // 3333 kbps -> 416 625 B/s average -> 624 937 B per 1 s window.
+        assert_eq!(rate_limit_bytes(3333), 624_937);
+        assert_eq!(rate_limit_bytes(0), 0);
+    }
+
+    /// On real hardware: the HEVC real-time session takes the hard limit,
+    /// initially and again after a live bitrate change.
+    #[test]
+    fn hardware_session_accepts_the_limit() {
+        let cfg = VtEncoderConfig { width: 3840, height: 2160, quality: 0.5, keyframe_interval: None };
+        let session = match VtEncoder::build_session_(&cfg, 3333) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("no VideoToolbox HEVC encoder here ({e}); skipped");
+                return;
+            }
+        };
+        assert!(set_rate_limit(&session, 3333), "DataRateLimits refused at creation");
+        assert!(set_rate_limit(&session, 900), "DataRateLimits refused on change");
     }
 }

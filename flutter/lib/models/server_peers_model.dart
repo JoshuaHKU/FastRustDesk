@@ -1,6 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/models/ab_model.dart';
+import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:get/get.dart';
+import 'package:window_manager/window_manager.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 
@@ -25,6 +31,10 @@ class ServerPeer {
   final String hostname;
   final String platform;
 
+  /// 110: the name the device gave itself (Settings -> General), from
+  /// FastRDServer 1.9.3+. Empty when unset or from an older server.
+  final String name;
+
   /// The name the user gave this device, or empty.
   ///
   /// **Not from the server.** An alias is a local, per-operator label -- the
@@ -40,6 +50,7 @@ class ServerPeer {
     required this.lastRegMs,
     required this.hostname,
     required this.platform,
+    this.name = '',
     this.alias = '',
   });
 
@@ -50,7 +61,12 @@ class ServerPeer {
         lastRegMs: (j['last_reg_ms'] as num?)?.toInt() ?? -1,
         hostname: j['hostname'] as String? ?? '',
         platform: j['platform'] as String? ?? '',
+        name: j['name'] as String? ?? '',
       );
+
+  /// 110: what the device calls itself: its chosen name, else its hostname.
+  /// This is what address-book entries are filled with and follow.
+  String get selfName => name.isNotEmpty ? name : hostname;
 
   /// What to show as the primary label.
   ///
@@ -61,7 +77,7 @@ class ServerPeer {
   /// (a device registered by a client too old to report a hostname).
   String get displayName {
     if (alias.isNotEmpty) return alias;
-    if (hostname.isNotEmpty) return hostname;
+    if (selfName.isNotEmpty) return selfName;
     return id;
   }
 }
@@ -83,12 +99,41 @@ class ServerPeersModel with ChangeNotifier {
   /// same in the UI otherwise.
   String get error => _error;
 
-  Future<void> pull({bool quiet = false}) async {
-    if (_loading) return;
-    if (!quiet) {
+  /// 111: one roster pull (and address-book fill) at a time, quiet or not.
+  ///
+  /// 110 guarded only the spinner pulls, so two quiet pulls could run side by
+  /// side; one of them filled the address book while it was being re-read and
+  /// rebuilt it from empty, dropping the machine's own entry (seen on one
+  /// Mac, 2026-12-04 20:14). A pull asked for while one runs is folded into a
+  /// single follow-up run instead of running alongside it.
+  Future<void>? _inflight;
+  bool _again = false;
+
+  Future<void> pull({bool quiet = false}) {
+    if (!quiet && !_loading) {
       _loading = true;
       notifyListeners();
     }
+    final running = _inflight;
+    if (running != null) {
+      _again = true;
+      return running;
+    }
+    final f = () async {
+      try {
+        do {
+          _again = false;
+          await _pullOnce();
+        } while (_again);
+      } finally {
+        _inflight = null;
+      }
+    }();
+    _inflight = f;
+    return f;
+  }
+
+  Future<void> _pullOnce() async {
     try {
       final raw = await bind.mainGetCommon(key: 'server-peers');
       final decoded = jsonDecode(raw);
@@ -104,7 +149,7 @@ class ServerPeersModel with ChangeNotifier {
         // filling them in afterwards would leave the list ordered by names it no
         // longer shows.
         for (final p in _peers) {
-          p.alias = await _resolveAlias(p.id);
+          p.alias = await _resolveAlias(p);
         }
         // Online first, then by name, so the machines you can actually reach
         // are not buried under stale entries.
@@ -124,7 +169,53 @@ class ServerPeersModel with ChangeNotifier {
       _loading = false;
       notifyListeners();
     }
-    await _syncToAddressBook();
+    try {
+      await _syncToAddressBook();
+    } catch (_) {}
+  }
+
+  /// LOCAL FORK: when the roster is refreshed (build 109).
+  ///
+  /// Before 109 the only trigger was the 「可访问设备」 panel's first build, so a
+  /// machine whose user never opened that panel never learned of a device that
+  /// joined the account later -- neither in that panel nor in the address book,
+  /// which is filled from this roster. One controller went two days without
+  /// seeing a laptop bound in between. The triggers now are:
+  ///
+  ///   * startup and every sign-in ([UserModel.updateOtherModels]);
+  ///   * every switch to the address book or 「可访问设备」 tab, and its refresh
+  ///     button ([PeerTabPage]);
+  ///   * every [_autoEvery] while the main window is visible ([ensureAutoRefresh]).
+  ///
+  /// Each is one short request to the ID server, rate-limited there per account.
+  static const _autoEvery = Duration(minutes: 10);
+  Timer? _autoTimer;
+
+  /// Start the periodic refresh once; later calls are no-ops.
+  void ensureAutoRefresh() {
+    if (_autoTimer != null) return;
+    _autoTimer = Timer.periodic(_autoEvery, (_) async {
+      if (isDesktop) {
+        try {
+          if (!await windowManager.isVisible() ||
+              await windowManager.isMinimized()) {
+            return;
+          }
+        } catch (_) {
+          // No window to ask about: refresh anyway, it is cheap.
+        }
+      }
+      await refreshQuietly();
+    });
+  }
+
+  /// Address book (current) and roster, without spinners or error toasts.
+  Future<void> refreshQuietly() async {
+    final ffi = parent.target;
+    if (ffi != null && ffi.userModel.isLogin) {
+      await ffi.abModel.pullAb(force: ForcePullAb.current, quiet: true);
+    }
+    await pull(quiet: true);
   }
 
   /// LOCAL FORK: put group devices into the address book if they are missing.
@@ -132,7 +223,7 @@ class ServerPeersModel with ChangeNotifier {
   /// The two lists answer different questions -- 「可访问的设备」 is "what does
   /// the server say exists", 地址簿 is "what have I saved" -- and a device you can
   /// reach but have never saved falls between them. This closes that gap on
-  /// every refresh, including the one at startup.
+  /// every roster refresh; see [ensureAutoRefresh] for when those happen.
   ///
   /// Deliberately quiet and best-effort:
   ///
@@ -158,23 +249,59 @@ class ServerPeersModel with ChangeNotifier {
       // rather than pollute the address book.
       return;
     }
+    // 111: write only to a legacy address book (the only kind FastRDServer
+    // serves) that this pass has just re-read successfully, never while a
+    // read is in flight, and push it once.
+    final ab = ffi.abModel.current;
+    if (ab is! LegacyAb) return;
+    for (var i = 0; i < 50 && ab.abPulling; i++) {
+      await Future.delayed(const Duration(milliseconds: 200));
+    }
+    if (ab.abPulling) return;
+    // The legacy address book is saved as one whole document, so writing a
+    // stale or half-loaded copy would drop whatever else is in it. Re-read it
+    // first and give up unless that read succeeded.
+    ab.pullError.value = '';
+    await ab.pullAb(quiet: true);
+    if (!ab.initialized || ab.abPulling || ab.pullError.isNotEmpty) return;
+    if (!identical(ffi.abModel.current, ab)) return;
+
+    Peer? entry(String id) => ab.peers.firstWhereOrNull((e) => e.id == id);
+    final adds = <Peer>[];
+    final renames = <Peer, String>{};
+    final remember = <String, String>{};
     for (final p in _peers) {
       if (p.id.isEmpty || p.id == myId) continue;
-      if (ffi.abModel.find(p.id) != null) continue;
-      try {
+      final e = entry(p.id);
+      if (e == null) {
         // Carry a name across too: a device added silently and shown as nine
-        // digits is not much use. Falls back to the hostname the server reports.
-        await ffi.abModel.addIdToCurrent(
-          p.id,
-          p.alias.isNotEmpty ? p.alias : p.hostname,
-          '',
-          [],
-          '',
-        );
-      } catch (_) {
-        // Keep going -- one device failing must not stop the rest.
+        // digits is not much use. 110: the device's own name, else hostname.
+        final alias = p.alias.isNotEmpty ? p.alias : p.selfName;
+        adds.add(Peer.fromJson({'id': p.id, 'alias': alias, 'tags': []}));
+        if (p.alias.isEmpty) remember[p.id] = alias;
+      } else if (p.selfName.isNotEmpty &&
+          e.alias != p.selfName &&
+          _isAutoAlias(p, e.alias)) {
+        // 110: an alias that was filled in automatically follows the name the
+        // device now reports.
+        renames[e] = p.selfName;
+        remember[p.id] = p.selfName;
       }
     }
+    if (adds.isEmpty && renames.isEmpty) return;
+    if (ab.isFull()) return;
+    final before = ab.peers.length;
+    ab.peers.addAll(adds);
+    renames.forEach((e, alias) => e.alias = alias);
+    // Last check before the whole document goes out: it must still hold every
+    // entry it held when read, plus the additions.
+    if (ab.peers.length != before + adds.length) return;
+    if (await ab.pushAb(toastIfFail: false, toastIfSucc: false)) {
+      for (final kv in remember.entries) {
+        await _rememberAutoAlias(kv.key, kv.value);
+      }
+    }
+    ffi.abModel.currentAbPeers.refresh();
   }
 
   /// The user's name for a device, or '' if they never gave it one.
@@ -184,7 +311,8 @@ class ServerPeersModel with ChangeNotifier {
   /// local config is checked first: it is the direct target of that rename and
   /// exists even with no account. The address book is the fallback, which picks
   /// up a device renamed on *another* machine and synced here.
-  Future<String> _resolveAlias(String id) async {
+  Future<String> _resolveAlias(ServerPeer p) async {
+    final id = p.id;
     try {
       final local = await bind.mainGetPeerOption(id: id, key: 'alias');
       if (local.isNotEmpty) return local;
@@ -193,9 +321,38 @@ class ServerPeersModel with ChangeNotifier {
       // on the server, including ones never connected to from here.
     }
     try {
-      return parent.target?.abModel.find(id)?.alias ?? '';
+      final ab = parent.target?.abModel.find(id)?.alias ?? '';
+      // 110: an alias that was filled in automatically is not a choice anyone
+      // made -- let the device's own name show through.
+      return _isAutoAlias(p, ab) ? '' : ab;
     } catch (_) {
       return '';
     }
   }
+
+  /// 110: address-book aliases this machine filled in by itself, by device id,
+  /// in LocalConfig `fast-ab-auto-alias` (JSON). Lets an entry follow the
+  /// device's name until someone types a different one.
+  static const _kAutoAlias = 'fast-ab-auto-alias';
+  Map<String, String> _autoAliases() {
+    try {
+      final m = jsonDecode(bind.mainGetLocalOption(key: _kAutoAlias));
+      if (m is Map) return m.map((k, v) => MapEntry('$k', '$v'));
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> _rememberAutoAlias(String id, String alias) async {
+    final m = _autoAliases();
+    if (m[id] == alias) return;
+    m[id] = alias;
+    await bind.mainSetLocalOption(key: _kAutoAlias, value: jsonEncode(m));
+  }
+
+  /// Empty, the hostname (what fills before 110 used), or the value this
+  /// machine last filled in.
+  bool _isAutoAlias(ServerPeer p, String alias) =>
+      alias.isEmpty ||
+      (p.hostname.isNotEmpty && alias == p.hostname) ||
+      _autoAliases()[p.id] == alias;
 }

@@ -336,3 +336,48 @@ mod test {
         assert_eq!(f("", "ja-JP", false), "ja");
     }
 }
+
+/// FastRustDesk: every string the fork adds must be translated in every
+/// language (otherwise that language silently shows English).
+#[cfg(test)]
+mod fork_translation_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn is_fork_key(k: &str) -> bool {
+        k.starts_with("fast_") || k.starts_with("mac_vd_") || k.starts_with("privacy_mode_impl_macos_")
+    }
+
+    #[test]
+    fn fork_keys_in_every_language() {
+        let all: Vec<(&str, &HashMap<&str, &str>)> = vec![
+            ("ar", ar::T.deref()), ("be", be::T.deref()), ("bg", bg::T.deref()), ("ca", ca::T.deref()),
+            ("cn", cn::T.deref()), ("cs", cs::T.deref()), ("da", da::T.deref()), ("de", de::T.deref()),
+            ("el", el::T.deref()), ("eo", eo::T.deref()), ("es", es::T.deref()), ("et", et::T.deref()),
+            ("eu", eu::T.deref()), ("fa", fa::T.deref()), ("fi", fi::T.deref()), ("fr", fr::T.deref()),
+            ("ge", ge::T.deref()), ("gu", gu::T.deref()), ("he", he::T.deref()), ("hi", hi::T.deref()),
+            ("hr", hr::T.deref()), ("hu", hu::T.deref()), ("id", id::T.deref()), ("it", it::T.deref()),
+            ("ja", ja::T.deref()), ("ko", ko::T.deref()), ("kz", kz::T.deref()), ("lt", lt::T.deref()),
+            ("lv", lv::T.deref()), ("ml", ml::T.deref()), ("nb", nb::T.deref()), ("nl", nl::T.deref()),
+            ("pl", pl::T.deref()), ("ptbr", ptbr::T.deref()), ("ro", ro::T.deref()), ("ru", ru::T.deref()),
+            ("sc", sc::T.deref()), ("sk", sk::T.deref()), ("sl", sl::T.deref()), ("sq", sq::T.deref()),
+            ("sr", sr::T.deref()), ("sv", sv::T.deref()), ("ta", ta::T.deref()), ("th", th::T.deref()),
+            ("tr", tr::T.deref()), ("tw", tw::T.deref()), ("uk", uk::T.deref()), ("vi", vi::T.deref()),
+        ];
+        let fork: Vec<&str> = en::T.keys().copied().filter(|k| is_fork_key(k)).collect();
+        assert!(fork.len() > 150, "fork keys not found in en ({})", fork.len());
+        let mut missing = Vec::new();
+        for (code, m) in &all {
+            for k in &fork {
+                if m.get(k).map(|v| v.trim().is_empty()).unwrap_or(true) {
+                    missing.push(format!("{code}:{k}"));
+                }
+            }
+            // And nothing the fork added only to one language.
+            for k in m.keys().filter(|k| is_fork_key(k)) {
+                assert!(en::T.contains_key(k), "{code} has {k}, which en.rs lacks");
+            }
+        }
+        assert!(missing.is_empty(), "{} untranslated, e.g. {:?}", missing.len(), &missing[..missing.len().min(10)]);
+    }
+}

@@ -240,6 +240,8 @@ pub struct Capturer {
     format: PixelFormat,
     display: Display,
     stopped: Arc<Mutex<bool>>,
+    /// Generation of EXCLUDED_WINDOWS this capturer's filter was built from.
+    excluded_gen: u64,
 }
 
 impl Capturer {
@@ -299,9 +301,36 @@ impl Capturer {
             .with_queue_depth(config.queue_length.max(3) as u32)
             .with_pixel_format(sck_fmt);
 
+        // FastRustDesk 1.6.0: windows the remote must not see (the privacy-screen
+        // notice). A capturer built from an older list reports itself stale
+        // (excluded_changed) and is rebuilt, so this read is always current.
+        let (excluded_gen, excluded_ids) = {
+            let e = EXCLUDED_WINDOWS.lock().unwrap();
+            (e.0, e.1.clone())
+        };
+        let excluded: Vec<SCWindow> = if excluded_ids.is_empty() {
+            Vec::new()
+        } else {
+            SCShareableContent::get()
+                .map(|c| {
+                    c.windows()
+                        .into_iter()
+                        .filter(|w| excluded_ids.contains(&w.window_id()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if excluded.len() != excluded_ids.len() {
+            hbb_common::log::warn!(
+                "sck: {} of {} excluded windows found",
+                excluded.len(),
+                excluded_ids.len()
+            );
+        }
+        let excluded_refs: Vec<&SCWindow> = excluded.iter().collect();
         let filter = SCContentFilter::create()
             .with_display(&sc_display)
-            .with_excluding_windows(&[])
+            .with_excluding_windows(&excluded_refs)
             .build();
 
         let mut stream = SCStream::new(&filter, &stream_config);
@@ -322,6 +351,7 @@ impl Capturer {
             format,
             display,
             stopped,
+            excluded_gen,
         })
     }
 
@@ -341,11 +371,39 @@ impl Capturer {
     pub fn is_stopped(&self) -> bool {
         self.stopped.lock().map(|s| *s).unwrap_or(false)
     }
+
+    /// FastRustDesk 1.6.0: the excluded-window list changed after this capturer
+    /// was built, so its filter is stale and it must be rebuilt. Needed because
+    /// switching privacy mode from black to notice keeps the same privacy conn
+    /// id, which is the only other thing that recreates the capturer -- the
+    /// notice window was being captured and covered the remote picture.
+    pub fn excluded_changed(&self) -> bool {
+        EXCLUDED_WINDOWS
+            .lock()
+            .map(|e| e.0 != self.excluded_gen)
+            .unwrap_or(false)
+    }
 }
 
 impl Drop for Capturer {
     fn drop(&mut self) {
         let _ = self.stream.stop_capture();
+    }
+}
+
+lazy_static::lazy_static! {
+    /// (generation, CGWindowIDs). The generation lets running capturers notice
+    /// the list changed (Capturer::excluded_changed).
+    static ref EXCLUDED_WINDOWS: Mutex<(u64, Vec<u32>)> = Default::default();
+}
+
+/// FastRustDesk 1.6.0: CGWindowIDs to leave out of the capture. Capturers built
+/// before the change report themselves stale and get rebuilt with the new list.
+pub fn set_excluded_windows(ids: Vec<u32>) {
+    let mut e = EXCLUDED_WINDOWS.lock().unwrap();
+    if e.1 != ids {
+        e.0 += 1;
+        e.1 = ids;
     }
 }
 

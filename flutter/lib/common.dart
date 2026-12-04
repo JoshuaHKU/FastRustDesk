@@ -2601,6 +2601,12 @@ connect(BuildContext context, String id,
     } catch (_) {}
   }
   id = id.replaceAll(' ', '');
+  // FastRustDesk 1.8 (D17): mobile does not go through the desktop window
+  // manager (which blocks this already), so refuse connecting to ourselves here.
+  if (isMobile && await isOwnId(id)) {
+    showToast(translate('fast_err_self_connect'));
+    return;
+  }
   final oldId = id;
   id = await bind.mainHandleRelayId(id: id);
   forceRelay = id != oldId || forceRelay;
@@ -3196,7 +3202,9 @@ Widget buildRemoteBlock(
     {required Widget child,
     required RxBool block,
     required bool mask,
-    WhetherUseRemoteBlock? use}) {
+    WhetherUseRemoteBlock? use,
+    // FastRustDesk: drawn above the mask and still clickable while blocked.
+    Widget? above}) {
   return Obx(() => MouseRegion(
         onEnter: (_) async {
           await shouldBeBlocked(block, use);
@@ -3212,6 +3220,7 @@ Widget buildRemoteBlock(
                 child: Container(
                   color: Colors.black.withOpacity(0.5),
                 )),
+          if (above != null) above,
         ]),
       ));
 }
@@ -3658,6 +3667,11 @@ Future<bool> setServerConfig(
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
   await bind.mainSetOption(key: 'key', value: config.key);
   final newApiServer = await bind.mainGetApiServer();
+  // FastRustDesk 1.8 (D01): an explicit plain-HTTP API server is used as is.
+  if (newApiServer.toLowerCase().startsWith('http://')) {
+    showToast(translate('fast_insecure_api_server'),
+        timeout: const Duration(seconds: 6));
+  }
   if (oldApiServer.isNotEmpty &&
       oldApiServer != newApiServer &&
       gFFI.userModel.isLogin) {
@@ -3996,8 +4010,12 @@ bool isChangePermanentPasswordDisabled() =>
     bind.mainGetBuildinOption(key: kOptionDisableChangePermanentPassword) ==
     'Y';
 
-bool isChangeIdDisabled() =>
-    bind.mainGetBuildinOption(key: kOptionDisableChangeId) == 'Y';
+// LOCAL FORK (110): always hidden. Changing the ID is a RustDesk Server Pro
+// feature -- FastRDServer answers NOT_SUPPORT ("服务器暂不支持") -- and the ID is
+// the device's address: account binding, update status, wake hints, audit,
+// every controller's address book, recent list and saved password hang on it.
+// A readable name is the device name in Settings -> General instead.
+bool isChangeIdDisabled() => true;
 
 bool isUnlockPinDisabled() =>
     bind.mainGetBuildinOption(key: kOptionDisableUnlockPin) == 'Y';

@@ -251,6 +251,24 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    // LOCAL FORK (1.9 b106): the frame's own size. With the peer's capture
+    // downscale (P1-c) it is smaller than the display, and the soft renderer
+    // must stretch it instead of decoding it at the display size.
+    w: usize,
+    h: usize,
+}
+
+/// LOCAL FORK (1.9 b106): a frame the peer captured smaller than the display
+/// (P1-c downscale) has the display's aspect ratio. Allow the rounding to even
+/// sizes; anything else is a stale or wrong frame.
+fn is_downscaled_frame(display: (usize, usize), frame: (usize, usize)) -> bool {
+    let ((dw, dh), (fw, fh)) = (display, frame);
+    if fw == 0 || fh == 0 || fw >= dw || fh >= dh {
+        return false;
+    }
+    let sx = fw as f64 / dw as f64;
+    let sy = fh as f64 / dh as f64;
+    (sx - sy).abs() * (dw.max(dh) as f64) <= 2.0
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -474,7 +492,10 @@ impl VideoRenderer {
             );
             // Peer info's handling is async and may be late than video frame's handling
             // Allow peer info not set, but not allow wrong width/height for correct local cursor position
-            if info.size != (0, 0) {
+            // LOCAL FORK (1.9 b106): a downscaled capture is fine; the Texture
+            // widget is laid out at the display size and stretches it, and the
+            // cursor keeps mapping in display coordinates.
+            if info.size != (0, 0) && !is_downscaled_frame(info.size, (rgba.w, rgba.h)) {
                 return false;
             }
         }
@@ -758,6 +779,7 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                ("frame_size", &status.frame_size.map_or(NULL, |it| it)),
             ],
             &[],
         );
@@ -1239,9 +1261,11 @@ impl FlutterHandler {
             }
             // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+            (rgba_data.w, rgba_data.h) = (rgba.w, rgba.h);
         } else {
             let mut rgba_data = RgbaData::default();
             std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
+            (rgba_data.w, rgba_data.h) = (rgba.w, rgba.h);
             rgba_data.valid = true;
             rgba_write_lock.insert(display, rgba_data);
         }
@@ -1758,6 +1782,21 @@ pub extern "C" fn session_get_rgba(session_uuid_str: *const char, display: usize
     }
 
     std::ptr::null()
+}
+
+/// LOCAL FORK (1.9 b106): the size of the frame `session_get_rgba` hands out,
+/// `width << 32 | height`, 0 when there is none. Read by the soft renderer to
+/// draw a downscaled capture (P1-c) at the display size.
+#[no_mangle]
+pub extern "C" fn session_get_rgba_dims(session_uuid_str: *const char, display: usize) -> u64 {
+    if let Ok(session_id) = char_to_session_id(session_uuid_str) {
+        if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+            if let Some(d) = s.display_rgbas.read().unwrap().get(&display) {
+                return ((d.w as u64) << 32) | (d.h as u64 & 0xffff_ffff);
+            }
+        }
+    }
+    0
 }
 
 pub fn session_next_rgba(session_id: SessionID, display: usize) {
@@ -2446,5 +2485,25 @@ pub(super) mod async_tasks {
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
+    }
+}
+
+#[cfg(test)]
+mod fast_downscale_tests {
+    use super::is_downscaled_frame;
+
+    #[test]
+    fn fast_downscaled_frame_check() {
+        // P1-c sizes: even-rounded halves and other scales of common displays.
+        assert!(is_downscaled_frame((3840, 2160), (1920, 1080)));
+        assert!(is_downscaled_frame((3840, 2160), (2688, 1512)));
+        assert!(is_downscaled_frame((3024, 1964), (1512, 982)));
+        assert!(is_downscaled_frame((2560, 1440), (1792, 1008)));
+        // Same size, larger, empty, or another shape is not a downscale.
+        assert!(!is_downscaled_frame((1920, 1080), (1920, 1080)));
+        assert!(!is_downscaled_frame((1920, 1080), (3840, 2160)));
+        assert!(!is_downscaled_frame((1920, 1080), (0, 0)));
+        assert!(!is_downscaled_frame((3840, 2160), (1920, 1200)));
+        assert!(!is_downscaled_frame((3840, 2160), (1080, 1920)));
     }
 }

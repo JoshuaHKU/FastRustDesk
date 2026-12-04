@@ -119,7 +119,11 @@ fn all_users_ack() -> bool {
 fn video_inflight_limit() -> usize {
     Config::get_option("fast-video-inflight")
         .parse::<usize>()
-        .unwrap_or(2)
+        // 1.9 P1-a‴: 3, was 2. With 2 in flight the frame rate is bounded
+        // by 2000 / latency_ms (23-30 fps at 65-85 ms) and any KCP
+        // retransmission stalls the sender: blocked 72 % of the time in the
+        // 98 test. Congestion still drops it to 1 (link_tight).
+        .unwrap_or(3)
         .clamp(1, 4)
 }
 
@@ -164,6 +168,26 @@ struct VideoFrameController {
     // samples, see on_fetched and VideoQoS.
     last_ack: HashMap<i32, Instant>,
     inflight_limit: usize,
+    // LOCAL FORK (1.9 P1-a''): frames sent in the last PACE_WINDOW, for the
+    // send budget (see `pace`), and the budget factor (0 = off).
+    sent_window: std::collections::VecDeque<(Instant, usize)>,
+    pace_factor: f32,
+    paced: Duration,
+    paced_logged: Instant,
+}
+
+/// LOCAL FORK (1.9 P1-a''): window and longest single wait of the send budget.
+const PACE_WINDOW: Duration = Duration::from_secs(1);
+const PACE_MAX_WAIT: Duration = Duration::from_millis(250);
+
+/// `fast-video-pace` = budget as a multiple of the target bitrate over one
+/// second (default 1.5, 0 = off, else 1.0..=4.0).
+fn video_pace_factor() -> f32 {
+    match Config::get_option("fast-video-pace").trim().parse::<f32>() {
+        Ok(v) if v == 0.0 => 0.0,
+        Ok(v) => v.clamp(1.0, 4.0),
+        Err(_) => 1.5,
+    }
 }
 
 impl VideoFrameController {
@@ -175,6 +199,64 @@ impl VideoFrameController {
             inflight: HashMap::new(),
             last_ack: HashMap::new(),
             inflight_limit: video_inflight_limit(),
+            sent_window: Default::default(),
+            pace_factor: video_pace_factor(),
+            paced: Duration::ZERO,
+            paced_logged: Instant::now(),
+        }
+    }
+
+    /// LOCAL FORK (1.9 P1-a''): hold the next capture while more than
+    /// `pace_factor` x the target (capped) bitrate went out in the last second.
+    ///
+    /// VideoToolbox overshoots on bursts of change (window drags at 4K): the
+    /// 97 test saw 9-14 Mbps per 2 s against a 3.3 Mbps target, which queued
+    /// on the VPN and showed up as 370-720 ms latency. DataRateLimits did not
+    /// hold it. Encoded frames cannot be dropped (later frames reference
+    /// them), so the budget delays the next capture instead: during a burst
+    /// the frame rate drops, the bitrate stays near the target.
+    fn pace(&mut self) {
+        if self.pace_factor <= 0.0 {
+            return;
+        }
+        let target = {
+            let q = VIDEO_QOS.lock().unwrap();
+            let b = q.bitrate();
+            match q.link_cap_kbps() {
+                Some(c) if b > 0 => c.min(b),
+                Some(c) => c,
+                None => b,
+            }
+        };
+        if target == 0 {
+            return;
+        }
+        let budget_bits = target as f64 * 1000.0 * self.pace_factor as f64;
+        let begin = Instant::now();
+        loop {
+            let now = Instant::now();
+            while matches!(self.sent_window.front(), Some((t, _)) if now.duration_since(*t) > PACE_WINDOW) {
+                self.sent_window.pop_front();
+            }
+            let bits: f64 = self.sent_window.iter().map(|x| x.1 as f64 * 8.0).sum();
+            if bits <= budget_bits || now.duration_since(begin) >= PACE_MAX_WAIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.paced += begin.elapsed();
+        if self.paced_logged.elapsed() >= Duration::from_secs(10) {
+            if self.paced >= Duration::from_millis(50) {
+                log::info!(
+                    "pace: held captures {:?} in the last {:?} (target {} kbps x {})",
+                    self.paced,
+                    self.paced_logged.elapsed(),
+                    target,
+                    self.pace_factor
+                );
+            }
+            self.paced = Duration::ZERO;
+            self.paced_logged = Instant::now();
         }
     }
 
@@ -192,6 +274,7 @@ impl VideoFrameController {
             for id in conn_ids.iter() {
                 self.inflight.entry(*id).or_default().push_back((tm, bytes));
             }
+            self.sent_window.push_back((tm, bytes));
             self.send_conn_ids = conn_ids;
             self.publish_conn_ids();
         }
@@ -239,7 +322,7 @@ impl VideoFrameController {
             _ => None,
         };
         self.last_ack.insert(id, now);
-        VIDEO_QOS.lock().unwrap().link_ack(rate, latency_ms);
+        VIDEO_QOS.lock().unwrap().link_ack(rate, latency_ms, bytes);
     }
 
     /// In-flight limit for one connection: `fast-video-inflight` for those
@@ -262,6 +345,13 @@ impl VideoFrameController {
             return;
         }
         let ack_conns = VIDEO_ACK_CONNS.lock().unwrap().clone();
+        // LOCAL FORK (1.9 P1-a): one frame in flight while the link is
+        // congested, so the standing queue is one frame, not two.
+        let tight = VIDEO_QOS.lock().unwrap().link_tight();
+        let saved_limit = self.inflight_limit;
+        if tight {
+            self.inflight_limit = 1;
+        }
         let begin = Instant::now();
         // Take whatever has already arrived without blocking.
         for id in self.drain_fetched(0) {
@@ -302,6 +392,7 @@ impl VideoFrameController {
         if let Some(t) = blocked_since {
             VIDEO_QOS.lock().unwrap().link_blocked(t.elapsed());
         }
+        self.inflight_limit = saved_limit;
         self.publish_conn_ids();
     }
 
@@ -896,6 +987,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                 .capture_scale(c.width, c.height, all_ack);
             if (want - built_scale).abs() > 0.01 {
                 log::info!("switch due to capture scale {} -> {}", built_scale, want);
+                // 1.9 b106: tell the client first. The display info is the same,
+                // but a SwitchDisplay makes every client (old ones too) rebuild
+                // its decoder. A hardware decoder kept from before writes the
+                // smaller frames into its old-size surface, so the client showed
+                // them in the top-left corner over the stale full frame. Frames
+                // queued before this message are all at the old size; the next
+                // one is the new capturer's keyframe.
+                if let Some(msg) =
+                    make_display_changed_msg(display_idx, None, VideoSource::Monitor)
+                {
+                    sp.send_shared(Arc::new(msg));
+                }
                 bail!("SWITCH");
             }
         }
@@ -1112,6 +1215,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             check_privacy_mode_changed(&sp, display_idx, &c)?;
         }
         frame_controller.wait_inflight(3_000);
+        frame_controller.pace();
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1679,5 +1783,33 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
         .send((hbb_common::tokio::time::Instant::now(), Arc::new(msg_out)))
     {
         log::error!("Failed to send screenshot, {}", e);
+    }
+}
+
+#[cfg(test)]
+mod fast_pace_tests {
+    use super::*;
+
+    // Named fast_* so fast-release/run-tests.sh picks it up.
+    #[test]
+    fn fast_pace_holds_over_budget_and_not_under() {
+        VIDEO_QOS.lock().unwrap().store_bitrate(1000);
+        let mut c = VideoFrameController::new(99);
+        c.pace_factor = 1.5;
+        // 0.75 Mbit in the last second: under the 1.5 Mbit budget.
+        c.sent_window.push_back((Instant::now(), 93_750));
+        let t = Instant::now();
+        c.pace();
+        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        // 2.4 Mbit more: over budget, held up to PACE_MAX_WAIT.
+        c.sent_window.push_back((Instant::now(), 300_000));
+        let t = Instant::now();
+        c.pace();
+        assert!(t.elapsed() >= Duration::from_millis(200), "{:?}", t.elapsed());
+        // Off.
+        c.pace_factor = 0.0;
+        let t = Instant::now();
+        c.pace();
+        assert!(t.elapsed() < Duration::from_millis(5));
     }
 }

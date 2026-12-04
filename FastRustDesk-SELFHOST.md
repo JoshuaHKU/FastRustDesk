@@ -35,9 +35,10 @@ FastRDRelay  -p 41117 -k _
 | 41114 | TCP | 账号 HTTP API（登录 / 地址簿） | `port - 2` |
 | 41115 | TCP | NAT 类型探测（与 41116 比对回报端口） | `port - 1` |
 | 41116 | **TCP + UDP** | ID 注册、打洞信令（UDP 别漏） | `-p` |
-| 41117 | TCP | 中继（打洞失败兜底） | hbbr `-p` |
+| 41117 | **TCP + UDP** | 中继（打洞失败兜底；1.9 起也走 KCP over UDP） | hbbr `-p` |
 | 41118 | TCP | WebSocket 版 ID 服务 | `port + 2` |
 | 41119 | TCP | WebSocket 版中继 | relay `port + 2` |
+| 41120 | TCP | 账号与设备 API（HTTPS，1.8 起） | `port + 4` |
 
 客户端侧同理：只要把 `custom-rendezvous-server` 写成 `rd.example.com:41116`，
 41115（`increase_port(-1)`）和 41114（`increase_port(-2)`）自动跟着走，
@@ -68,13 +69,14 @@ relay-server = 'rd.example.com:41117'
 > 杀掉进程会立刻被拉起。**必须走 GUI**（设置 → 网络 → ID/中继服务器）
 > 或 `sudo FastRustDesk --option ...`。
 >
-> Windows 便携运行时没有这个约束，改文件即生效（240 就是这么配的）。
+> Windows 便携运行时没有这个约束，改文件即生效。
 
 macOS 端的正确做法：
 
 ```bash
-sudo /Applications/FastRustDesk.app/Contents/MacOS/FastRustDesk --option custom-rendezvous-server rd.example.com:41116
-sudo /Applications/FastRustDesk.app/Contents/MacOS/FastRustDesk --option relay-server rd.example.com:41117
+# 一定要带 -H，否则 sudo 保留 HOME，会把用户自己的 FastRustDesk2.toml 改成 root 所有
+sudo -H /Applications/FastRustDesk.app/Contents/MacOS/FastRustDesk --option custom-rendezvous-server rd.example.com:41116
+sudo -H /Applications/FastRustDesk.app/Contents/MacOS/FastRustDesk --option relay-server rd.example.com:41117
 ```
 
 `--option` 要求「已安装 + root」，而且是通过 IPC 交给**正在运行的** service 改的
@@ -82,7 +84,7 @@ sudo /Applications/FastRustDesk.app/Contents/MacOS/FastRustDesk --option relay-s
 
 ## 账号（地址簿登录）
 
-服务端首次启动会自动建 `user` / `user_token` 表，并创建 **admin/admin**：
+服务端首次启动会自动建表并创建管理员 `admin`，随机初始密码在 `data/initial-admin-password`（1.8 起；更早版本为 admin/admin）：
 
 ```bash
 cd /home/FastRDSvr/data
@@ -108,15 +110,17 @@ INFO [src/rendezvous_server.rs] same-account access to <DEVICE-ID> from ..., pas
 一次），否则 `peer` 表里没有那一行。
 
 > ⚠️ 免密的代价：**账号令牌是持有即可用的凭证** —— 拿到它就能免密进入该组
-> 所有设备，而它在网络上是明文传输的（只有登录载荷做了 sealed box 加密）。
+> 所有设备，而它在信令（rendezvous）链路上是明文传输的。1.8 起信令只带单独的
+> rdv 凭证，不再带 API 令牌。
 > 私有部署可以接受，公网暴露则不行。
 >
 > 另外这道放行在 approve_mode 那道闸**之后** —— 设了「必须手动确认」的机器，
 > 同组仍然要确认。**分组放宽的是密码，不是同意权。**
 
-密码用 argon2id13 加盐哈希存储。登录载荷走 libsodium sealed box
-（匿名公钥加密，无需握手和证书），所以 41114 虽是明文 HTTP，
-**密码不会明文过线**。仍然建议不要把 41114 暴露给不必要的来源。
+密码用 argon2id13 加盐哈希存储。1.8 客户端的 API 走 HTTPS（rendezvous 端口 + 4），
+登录载荷另外用 libsodium sealed box 加密到服务端公钥。**1.7 及更早的客户端登录是
+明文 JSON**（"已加密"是旧文档的误述），所以在关闭明文登录之前，不要把明文 API 端口
+暴露给不必要的来源。
 
 ## 运维
 

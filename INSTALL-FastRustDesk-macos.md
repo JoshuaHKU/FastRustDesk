@@ -210,11 +210,12 @@ SCK 对没有变化的桌面回报 `SCFrameStatus::Idle`，这类帧在流回调
 `http://<host>:<port-2>` 去发心跳（`/api/heartbeat`）——那是 RustDesk Server
 Pro 的接口，开源服务端没有。
 
-本分支改为**只有显式设置了 `api-server` 才发心跳**，所以默认不会有这类失败日志。
+本分支的做法：先请求服务器的 `/api/fast/caps`（1.8 起走 HTTPS 41120），只有对方是
+FastRDServer 且签名的能力列表里有 `heartbeat` 时才发心跳；探测失败就跳过，10 分钟后再试，
+与 `api-server` 填了什么无关。所以连开源服务端时不会有这类失败日志。
 
-> 即使那个端口上跑着 FastRDServer 的账号 API，它也**没有 `/api/heartbeat`**。
-> 端口有人监听 ≠ 那个接口存在。账号功能走的是客户端主动发起的
-> `/api/login`、`/api/ab`，与心跳无关。
+> FastRDServer 1.6 起实现了 `/api/heartbeat`，用于远程唤醒、远程断开、黑名单下发和版本分发。
+> 心跳请求用设备私钥签名，回复用服务器私钥签名，验证不过的回复一律不执行。
 
 ## 零拷贝硬件编码
 

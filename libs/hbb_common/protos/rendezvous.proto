@@ -98,6 +98,10 @@ message PunchHoleSent {
   string version = 5;
   int32 upnp_port = 6;
   bytes socket_addr_v6 = 7;
+  // FastRustDesk 1.9 (P0-1): private addresses the sender is listening on, and
+  // the 16-byte secret a connection must present before it is accepted.
+  repeated bytes fast_candidates = 1001;
+  bytes fast_candidate_secret = 1002;
 }
 
 message RegisterPk {
@@ -153,6 +157,10 @@ message PunchHoleResponse {
   bool is_udp = 9;
   int32 upnp_port = 10;
   bytes socket_addr_v6 = 11;
+  // FastRustDesk 1.9 (P0-1): the peer's private candidates (server-filtered to
+  // private ranges, at most 4) and their secret, copied from PunchHoleSent.
+  repeated bytes fast_candidates = 1001;
+  bytes fast_candidate_secret = 1002;
 }
 
 message ConfigUpdate {
@@ -192,6 +200,12 @@ message RelayResponse {
   int32 feedback = 9;
   bytes socket_addr_v6 = 10;
   int32 upnp_port = 11;
+  // FastRustDesk 1.9 (P0-1): private candidates of the side that set up the
+  // relay, so a private path can still win when the server forced relay
+  // (e.g. one side registered from the server's LAN). Same rules as
+  // PunchHoleSent: server-filtered to private ranges, at most 4.
+  repeated bytes fast_candidates = 1001;
+  bytes fast_candidate_secret = 1002;
 }
 
 message SoftwareUpdate { string url = 1; }
@@ -262,6 +276,10 @@ message PeerBrief {
   int64 last_reg_ms = 4;   // milliseconds since the peer last registered
   string hostname = 5;
   string platform = 6;
+  // FastRustDesk 110 / FastRDServer 1.9.3: the name the device gave itself
+  // (Settings -> General), reported through the device-signed /api/sysinfo.
+  // Empty = not set; show the hostname instead.
+  string name = 7;
 }
 
 message ListPeersResponse {

@@ -1084,6 +1084,16 @@ pub extern "C" fn wire_main_http_request(
 }
 
 #[no_mangle]
+pub extern "C" fn wire_main_fast_login(port_: i64, req_json: *mut wire_uint_8_list) {
+    wire_main_fast_login_impl(port_, req_json)
+}
+
+#[no_mangle]
+pub extern "C" fn wire_main_get_api_ca() -> support::WireSyncReturn {
+    wire_main_get_api_ca_impl()
+}
+
+#[no_mangle]
 pub extern "C" fn wire_main_get_local_option(
     key: *mut wire_uint_8_list,
 ) -> support::WireSyncReturn {

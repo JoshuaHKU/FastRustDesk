@@ -32,7 +32,18 @@ pub fn run(rx: Receiver<RecordState>) {
         );
         // This URL is used for TLS connectivity testing and fallback detection.
         let login_option_url = format!("{}/api/login-options", &api_server);
-        let client = create_http_client_with_url(&login_option_url);
+        // D01: the account API never gets the probing, downgrading client.
+        let client = if crate::common::is_api_url(&login_option_url) {
+            match crate::hbbs_http::create_api_client(&login_option_url) {
+                Ok(c) => c,
+                Err(e) => {
+                    log::error!("record upload: no API client: {e}");
+                    return;
+                }
+            }
+        } else {
+            create_http_client_with_url(&login_option_url)
+        };
         let mut uploader = RecordUploader {
             client,
             api_server,

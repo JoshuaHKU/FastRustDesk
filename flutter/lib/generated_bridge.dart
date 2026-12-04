@@ -764,6 +764,18 @@ abstract class Rustdesk {
 
   FlutterRustBridgeTaskConstMeta get kMainHttpRequestConstMeta;
 
+  /// FastRustDesk 1.8 (D02): sealed `/api/login`. Answers the server's usual JSON
+  /// (with `rdv_token`) or `{"error": ...}`. A dedicated entry point, so the
+  /// request never travels inside a generic key string that might get logged.
+  Future<String> mainFastLogin({required String reqJson, dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainFastLoginConstMeta;
+
+  /// FastRustDesk 1.8 (D01): PEM of the compiled-in private API CA, or "".
+  String mainGetApiCa({dynamic hint});
+
+  FlutterRustBridgeTaskConstMeta get kMainGetApiCaConstMeta;
+
   String mainGetLocalOption({required String key, dynamic hint});
 
   FlutterRustBridgeTaskConstMeta get kMainGetLocalOptionConstMeta;
@@ -4477,6 +4489,39 @@ class RustdeskImpl implements Rustdesk {
       const FlutterRustBridgeTaskConstMeta(
         debugName: "main_http_request",
         argNames: ["url", "method", "body", "header"],
+      );
+
+  Future<String> mainFastLogin({required String reqJson, dynamic hint}) {
+    var arg0 = _platform.api2wire_String(reqJson);
+    return _platform.executeNormal(FlutterRustBridgeTask(
+      callFfi: (port_) => _platform.inner.wire_main_fast_login(port_, arg0),
+      parseSuccessData: _wire2api_String,
+      constMeta: kMainFastLoginConstMeta,
+      argValues: [reqJson],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kMainFastLoginConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "main_fast_login",
+        argNames: ["reqJson"],
+      );
+
+  String mainGetApiCa({dynamic hint}) {
+    return _platform.executeSync(FlutterRustBridgeSyncTask(
+      callFfi: () => _platform.inner.wire_main_get_api_ca(),
+      parseSuccessData: _wire2api_String,
+      constMeta: kMainGetApiCaConstMeta,
+      argValues: [],
+      hint: hint,
+    ));
+  }
+
+  FlutterRustBridgeTaskConstMeta get kMainGetApiCaConstMeta =>
+      const FlutterRustBridgeTaskConstMeta(
+        debugName: "main_get_api_ca",
+        argNames: [],
       );
 
   String mainGetLocalOption({required String key, dynamic hint}) {
@@ -10939,6 +10984,33 @@ class RustdeskWire implements FlutterRustBridgeWireBase {
           ffi.Pointer<wire_uint_8_list>,
           ffi.Pointer<wire_uint_8_list>,
           ffi.Pointer<wire_uint_8_list>)>();
+
+  void wire_main_fast_login(
+    int port_,
+    ffi.Pointer<wire_uint_8_list> req_json,
+  ) {
+    return _wire_main_fast_login(
+      port_,
+      req_json,
+    );
+  }
+
+  late final _wire_main_fast_loginPtr = _lookup<
+      ffi.NativeFunction<
+          ffi.Void Function(ffi.Int64,
+              ffi.Pointer<wire_uint_8_list>)>>('wire_main_fast_login');
+  late final _wire_main_fast_login = _wire_main_fast_loginPtr
+      .asFunction<void Function(int, ffi.Pointer<wire_uint_8_list>)>();
+
+  WireSyncReturn wire_main_get_api_ca() {
+    return _wire_main_get_api_ca();
+  }
+
+  late final _wire_main_get_api_caPtr =
+      _lookup<ffi.NativeFunction<WireSyncReturn Function()>>(
+          'wire_main_get_api_ca');
+  late final _wire_main_get_api_ca =
+      _wire_main_get_api_caPtr.asFunction<WireSyncReturn Function()>();
 
   WireSyncReturn wire_main_get_local_option(
     ffi.Pointer<wire_uint_8_list> key,

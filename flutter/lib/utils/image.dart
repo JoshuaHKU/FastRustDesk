@@ -96,12 +96,16 @@ class ImagePainter extends CustomPainter {
     required this.x,
     required this.y,
     required this.scale,
+    this.dstSize,
   });
 
   ui.Image? image;
   double x;
   double y;
   double scale;
+  // LOCAL FORK (1.9 b106): draw the image stretched to this size (in the same
+  // units as the image would otherwise be drawn) when it is set.
+  Size? dstSize;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -121,6 +125,20 @@ class ImagePainter extends CustomPainter {
     // The canvas.drawImage will not work on web
     if (isWeb) {
       paint.filterQuality = FilterQuality.high;
+    }
+    final dst = dstSize;
+    if (dst != null) {
+      if (paint.filterQuality == FilterQuality.none) {
+        paint.filterQuality = FilterQuality.low;
+      }
+      final img = image!;
+      canvas.drawImageRect(
+          img,
+          Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+          Rect.fromLTWH(x.toInt().toDouble(), y.toInt().toDouble(), dst.width,
+              dst.height),
+          paint);
+      return;
     }
     canvas.drawImage(
         image!, Offset(x.toInt().toDouble(), y.toInt().toDouble()), paint);

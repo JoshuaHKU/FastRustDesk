@@ -472,7 +472,11 @@ impl Connection {
             control_permissions,
             controlled_context,
             same_account,
+            fast_routed_peer,
         } = meta;
+        if let Some(p) = fast_routed_peer {
+            crate::fast_candidates::track_routed(id, p);
+        }
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -991,6 +995,9 @@ impl Connection {
                 }
                 Ok(conns) = hbbs_rx.recv() => {
                     if conns.contains(&id) {
+                        // FastRustDesk 1.6.0: also the "断开" button in the access
+                        // records page (FastRDServer /api/fast/disconnect).
+                        conn.post_alarm_audit_raw(FAST_ALARM_REMOTE_DISCONNECT, json!({ "ip": conn.ip.clone() }));
                         conn.send_close_reason_no_retry("Closed manually by web console").await;
                         conn.on_close("web console", true).await;
                         break;
@@ -1140,6 +1147,9 @@ impl Connection {
 
         if let Some(video_privacy_conn_id) = privacy_mode::get_privacy_mode_conn_id() {
             if video_privacy_conn_id == id {
+                // FastRustDesk 1.6.0: session over -> lock before uncovering.
+                #[cfg(target_os = "macos")]
+                privacy_mode::macos::mark_session_ending();
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
@@ -1169,6 +1179,7 @@ impl Connection {
             try_stop_record_cursor_pos();
         }
         conn.on_close("End", true).await;
+        crate::fast_candidates::untrack_routed(id);
         log::info!("#{} connection loop exited", id);
     }
 
@@ -1391,6 +1402,34 @@ impl Connection {
         true
     }
 
+    /// FastRustDesk 1.6.0: account blacklist (`fast-blacklist-ips`), pushed by
+    /// FastRDServer or set locally (design 5.5). Same answer as the whitelist, so
+    /// the controller cannot tell which list refused it.
+    async fn check_fast_blacklist_ip(&mut self, addr: &SocketAddr) -> bool {
+        if !crate::hbbs_http::fast_api::ip_blacklisted(addr.ip()) {
+            return true;
+        }
+        log::warn!("#{} refused: {} is blacklisted", self.inner.id, addr.ip());
+        self.send_login_error("Your ip is blocked by the peer").await;
+        self.post_alarm_audit_raw(FAST_ALARM_BLACKLIST, json!({ "ip": addr.ip(), "list": "ip" }));
+        false
+    }
+
+    /// `fast-blacklist-ids`. `my_id` is self-reported, so this only stops
+    /// controllers that tell the truth; the IP list is the real defence.
+    async fn check_fast_blacklist_id(&mut self) -> bool {
+        if !crate::hbbs_http::fast_api::id_blacklisted(&self.lr.my_id) {
+            return true;
+        }
+        log::warn!("#{} refused: id {} is blacklisted", self.inner.id, self.lr.my_id);
+        self.send_login_error("Your ID is blocked by the peer").await;
+        self.post_alarm_audit_raw(
+            FAST_ALARM_BLACKLIST,
+            json!({ "id": self.lr.my_id.clone(), "ip": self.ip.clone(), "name": self.lr.my_name.clone(), "list": "id" }),
+        );
+        false
+    }
+
     async fn check_id_whitelist(&mut self) -> bool {
         let id_whitelist: Vec<String> = Config::get_option(keys::OPTION_ID_WHITELIST)
             .split(',')
@@ -1452,6 +1491,9 @@ impl Connection {
     async fn on_open(&mut self, addr: SocketAddr) -> bool {
         log::debug!("#{} Connection opened from {}.", self.inner.id, addr);
         if !self.check_whitelist(&addr).await {
+            return false;
+        }
+        if !self.check_fast_blacklist_ip(&addr).await {
             return false;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1570,6 +1612,29 @@ impl Connection {
         });
     }
 
+    /// FastRustDesk 1.6.0 alarm types (>= 1000, outside upstream's enum).
+    fn post_alarm_audit_raw(&self, typ: i64, info: Value) {
+        let url = crate::get_audit_server(
+            Config::get_option("api-server"),
+            Config::get_option("custom-rendezvous-server"),
+            "alarm".to_owned(),
+        );
+        if url.is_empty() {
+            return;
+        }
+        let v = json!({
+            "id": Config::get_id(),
+            "uuid": crate::encode64(hbb_common::get_uuid()),
+            "typ": typ,
+            "info": info.to_string(),
+            "conn_id": self.inner.id(),
+            "nonce": uuid::Uuid::new_v4().to_string(),
+        });
+        tokio::spawn(async move {
+            allow_err!(Self::post_audit_async(url, v).await);
+        });
+    }
+
     fn post_alarm_audit(&self, typ: AlarmAuditType, info: Value) {
         let url = crate::get_audit_server(
             Config::get_option("api-server"),
@@ -1637,12 +1702,28 @@ impl Connection {
         const RETRY_BACKOFF_SECS: [u64; 2] = [10, 30];
         const ATTEMPTS: usize = RETRY_BACKOFF_SECS.len() + 1;
         let body = v.to_string();
+        // FastRustDesk 1.6.0: a FastRDServer takes signed records (fast_api.rs).
+        // Anything else only gets them when `api-server` was set on purpose -- the
+        // derived address is a guess, and against FastRDServer < 1.6 every record
+        // was a 404 (design 1.1).
+        let fast = crate::hbbs_http::fast_api::is_fast_url(&url, "audit").await;
+        if !fast && Config::get_option("api-server").is_empty() {
+            log::debug!("audit not sent: no audit-capable API server");
+            return Ok(String::new());
+        }
         let started = Instant::now();
         let mut attempt = 0usize;
         loop {
             attempt += 1;
+            let posted = if fast {
+                crate::hbbs_http::fast_api::post_signed(&url, body.clone())
+                    .await
+                    .map(|r| (r.status, r.body))
+            } else {
+                crate::post_request_with_status(url.clone(), body.clone(), "").await
+            };
             let (retryable, err) =
-                match crate::post_request_with_status(url.clone(), body.clone(), "").await {
+                match posted {
                     Ok((status, text)) => {
                         if (200..300).contains(&status) {
                             // Success is an empty body. hbbs reports handler
@@ -1865,6 +1946,11 @@ impl Connection {
         if self.conn_audit_two_factor != ConnAuditTwoFactor::None {
             audit["two_factor"] = json!(self.conn_audit_two_factor.as_i64());
         }
+        // FastRustDesk 1.6.0: lets FastRDServer keep same-account logins quiet
+        // in its notifications (design 5.2).
+        if self.same_account {
+            audit["same_account"] = json!(true);
+        }
         self.post_conn_audit(audit);
         #[allow(unused_mut)]
         let mut username = crate::platform::get_active_username();
@@ -1929,9 +2015,33 @@ impl Connection {
         // FastRustDesk: macOS virtual displays. Runs before the display list is
         // built so a headless Mac has something to show, and before the additions
         // are reported so the toolbar sees the result.
+        //
+        // 1.8 (D16): off the async worker, and at most 6 s: a slow create (or a
+        // queue behind another session's) lets this login go on without a
+        // virtual display instead of stalling; the display still appears and the
+        // session sees it on the next display-list refresh.
         #[cfg(target_os = "macos")]
         let vdisplay_initial = if self.is_remote() {
-            crate::vdisplay::on_login(self.inner.id(), self.lr.fast_client_display.as_ref())
+            let (conn_id, cdi) = (self.inner.id(), self.lr.fast_client_display.clone().into_option());
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || crate::vdisplay::on_login(conn_id, cdi)),
+            )
+            .await
+            {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    log::warn!("vdisplay: login of conn {} failed: {}", conn_id, e);
+                    None
+                }
+                Err(_) => {
+                    log::warn!(
+                        "vdisplay: conn {} logs in without waiting for the virtual display (> 6 s)",
+                        conn_id
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1939,6 +2049,14 @@ impl Connection {
         if crate::platform::is_installed() {
             platform_additions.insert("is_installed".into(), json!(true));
             platform_additions.extend(crate::vdisplay::platform_additions());
+            // FastRustDesk 1.6.0: lets the controller offer "secure restart".
+            // 1.8 (D16): the cached value only (refreshed in the background);
+            // unknown right after start = not declared, rather than running
+            // fdesetup on the login path.
+            if let Some((fv, auth)) = crate::fast_restart::filevault_cached() {
+                platform_additions.insert("fast_fv".into(), json!(fv as i32));
+                platform_additions.insert("fast_authrestart".into(), json!(auth as i32));
+            }
         }
 
         #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -2672,6 +2790,10 @@ impl Connection {
         self.video_ack_required = lr.video_ack_required;
         // LOCAL FORK (fast.6): let the video service know whose acks to trust.
         video_service::set_conn_video_ack(self.inner.id, lr.video_ack_required);
+        if lr.video_ack_required {
+            // LOCAL FORK (1.9 P1-a): starting cap from this peer's last session.
+            video_service::VIDEO_QOS.lock().unwrap().link_peer(&self.ip);
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2735,6 +2857,9 @@ impl Connection {
             }
             self.reset_session_scope_for_login();
             if !self.check_id_whitelist().await {
+                return false;
+            }
+            if !self.check_fast_blacklist_id().await {
                 return false;
             }
             match lr.union {
@@ -2913,11 +3038,10 @@ impl Connection {
                 // approve-mode gate above, so an operator who set "click to accept"
                 // still gets asked. Group membership loosens the password, not consent.
                 //
-                // The trade this makes explicit: the account token is a bearer
-                // credential. Whoever holds it can reach every device in the group
-                // without a password. It is not encrypted in transit (only the login
-                // payload is sealed), which is acceptable on a private deployment and
-                // would not be on a public one.
+                // The trade this makes explicit: the signalling credential (1.8: the
+                // separate rdv token, not the API bearer) still crosses the rendezvous
+                // link unencrypted, and whoever holds it can reach every device in the
+                // group without a password. Acceptable on a private deployment only.
                 if self.same_account {
                     log::info!(
                         "#{} authorized without password: same address-book account as {}",
@@ -3749,6 +3873,58 @@ impl Connection {
                             self.inner.id,
                             Some(Instant::now().into()),
                         );
+                    }
+                    // FastRustDesk 1.6.0: FileVault-aware restart (fast_restart.rs).
+                    // Same permission as the plain restart below.
+                    #[cfg(target_os = "macos")]
+                    Some(misc::Union::FastAuthRestart(mut r)) => {
+                        // 1.8 (D08): move the credentials out of the message at once.
+                        let username = std::mem::take(&mut r.username);
+                        let password = std::mem::take(&mut r.password);
+                        drop(r);
+                        let result = if !self.restart {
+                            let (mut u, mut p) = (username, password);
+                            zeroize::Zeroize::zeroize(&mut u);
+                            zeroize::Zeroize::zeroize(&mut p);
+                            Err("not_permitted".to_owned())
+                        } else {
+                            log::info!("#{} secure restart requested", self.inner.id);
+                            let reason = match crate::fast_restart::request(username, password).await {
+                                Ok(x) => x,
+                                Err(e) => {
+                                    log::warn!("#{} secure restart: service unreachable: {e}", self.inner.id);
+                                    Err("unavailable".to_owned())
+                                }
+                            };
+                            // Alarm only on credential failures and lockouts; an
+                            // unavailable service is not an authentication attempt.
+                            if let Err(reason) = &reason {
+                                if reason == crate::fast_restart::REASON_LOCKED
+                                    || reason == crate::fast_restart::REASON_AUTH_FAILED
+                                {
+                                    self.post_alarm_audit_raw(
+                                        FAST_ALARM_AUTH_RESTART_FAILED,
+                                        json!({ "reason": reason }),
+                                    );
+                                }
+                            }
+                            reason.map_err(|_| crate::fast_restart::ERR_GENERIC.to_owned())
+                        };
+                        if result.is_ok() {
+                            self.post_alarm_audit_raw(
+                                FAST_ALARM_AUTH_RESTART,
+                                json!({ "event": "auth_restart", "by": self.lr.my_id.clone(), "ip": self.ip.clone() }),
+                            );
+                        }
+                        let mut misc = Misc::new();
+                        misc.set_fast_auth_restart_result(FastAuthRestartResult {
+                            ok: result.is_ok(),
+                            error: result.err().unwrap_or_default(),
+                            ..Default::default()
+                        });
+                        let mut msg = Message::new();
+                        msg.set_misc(misc);
+                        self.send(msg).await;
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -4649,13 +4825,9 @@ impl Connection {
                     // FastRustDesk: our macOS virtual displays are resized by
                     // re-declaring their modes, not by the generic mode switch.
                     #[cfg(target_os = "macos")]
+                    // 1.8 (D16): queued on the vdisplay actor, not waited for.
                     if let Ok(id) = name.parse::<u32>() {
-                        if let Some(r) =
-                            crate::vdisplay::set_resolution(id, r.width as _, r.height as _)
-                        {
-                            if let Err(e) = r {
-                                log::error!("vdisplay: change resolution failed: {}", e);
-                            }
+                        if crate::vdisplay::set_resolution(id, r.width as _, r.height as _) {
                             return;
                         }
                     }
@@ -4776,6 +4948,32 @@ impl Connection {
         }
         if let Some(q) = o.supported_decoding.clone().take() {
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Update(self.inner.id(), q));
+        }
+        // 1.9 b108: the viewer's window size for this display.
+        if o.fast_view_size != 0 {
+            log::info!(
+                "#{} view size: {}",
+                self.inner.id(),
+                if o.fast_view_size > 0 {
+                    format!("{}x{}", o.fast_view_size >> 16, o.fast_view_size & 0xffff)
+                } else {
+                    "no limit".to_owned()
+                }
+            );
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .user_view_size(self.inner.id(), o.fast_view_size);
+        }
+        // 1.9 b107: the viewer's "allow automatic resolution lowering" switch.
+        if let Ok(q) = o.fast_keep_resolution.enum_value() {
+            if q != BoolOption::NotSet {
+                log::info!("#{} keep resolution: {}", self.inner.id(), q == BoolOption::Yes);
+                video_service::VIDEO_QOS
+                    .lock()
+                    .unwrap()
+                    .user_keep_resolution(self.inner.id(), q == BoolOption::Yes);
+            }
         }
         if let Ok(q) = o.lock_after_session_end.enum_value() {
             if q != BoolOption::NotSet {
@@ -5800,6 +5998,8 @@ impl Connection {
             && Self::is_bool_option_not_set(option.disable_camera)
             && Self::is_bool_option_not_set(option.terminal_persistent)
             && Self::is_bool_option_not_set(option.show_my_cursor)
+            && Self::is_bool_option_not_set(option.fast_keep_resolution)
+            && option.fast_view_size == 0
     }
 
     fn is_connection_housekeeping_message(msg: &Message) -> bool {
@@ -6406,6 +6606,13 @@ pub enum AlarmAuditType {
     SessionScopeViolation = 9,
     IdWhitelist = 10,
 }
+
+/// FastRustDesk 1.6.0 alarm types; names live in FastRDServer's fast.rs.
+pub const FAST_ALARM_AUTH_RESTART: i64 = 1001;
+pub const FAST_ALARM_REMOTE_DISCONNECT: i64 = 1002;
+pub const FAST_ALARM_BLACKLIST: i64 = 1003;
+/// 1.8 (D08): FileVault auth-restart failed or locked out.
+pub const FAST_ALARM_AUTH_RESTART_FAILED: i64 = 1004;
 
 pub enum FileAuditType {
     RemoteSend = 0,

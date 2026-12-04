@@ -1432,6 +1432,12 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
 
 void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
     OverlayDialogManager dialogManager) async {
+  // FastRustDesk 1.6.0: a FileVault Mac would stop at the pre-boot unlock
+  // screen, offline. Offer the one-time unlock (fdesetup authrestart).
+  if (pi.fastAuthRestart) {
+    _showFastAuthRestart(pi, id, sessionId, dialogManager);
+    return;
+  }
   final res = await dialogManager
       .show<bool>((setState, close, context) => CustomAlertDialog(
             title: Row(children: [
@@ -1459,6 +1465,193 @@ void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
             onSubmit: () => close(true),
           ));
   if (res == true) bind.sessionRestartRemoteDevice(sessionId: sessionId);
+}
+
+void _showFastAuthRestart(PeerInfo pi, String id, SessionID sessionId,
+    OverlayDialogManager dialogManager) {
+  final userCtl = TextEditingController(text: pi.username);
+  final pwCtl = TextEditingController();
+  var secure = true;
+  var hidePw = true;
+  String? userErr;
+  String? pwErr;
+  // 1.8 (D08): '' | 'verifying' | 'accepted' | 'failed' | 'not_permitted' | 'timeout'
+  var phase = '';
+  Timer? poll;
+  dialogManager.show((setState, close, context) {
+    closeDialog() {
+      poll?.cancel();
+      pwCtl.clear();
+      close();
+    }
+
+    startPolling() {
+      final started = DateTime.now();
+      poll = Timer.periodic(const Duration(milliseconds: 500), (t) async {
+        final st = await bind.sessionGetCommon(
+                sessionId: sessionId,
+                key: 'fast-auth-restart-state',
+                param: '') ??
+            '';
+        String next = '';
+        if (st == 'accepted') {
+          next = 'accepted';
+        } else if (st == 'failed:not_permitted') {
+          next = 'not_permitted';
+        } else if (st.startsWith('failed')) {
+          next = 'failed';
+        } else if (DateTime.now().difference(started) >=
+            // Outlasts the remote side: fdesetup 15 s inside the service's 30 s.
+            const Duration(seconds: 50)) {
+          next = 'timeout';
+        }
+        if (next.isNotEmpty) {
+          t.cancel();
+          setState(() => phase = next);
+        }
+      });
+    }
+
+    submit() {
+      if (phase.isNotEmpty) {
+        if (phase != 'verifying') closeDialog();
+        return;
+      }
+      if (secure) {
+        final user = userCtl.text.trim();
+        setState(() {
+          userErr = user.isEmpty ? translate('fast_restart_empty_user') : null;
+          pwErr = pwCtl.text.isEmpty
+              ? translate('fast_restart_empty_password')
+              : null;
+        });
+        if (userErr != null || pwErr != null) return;
+        bind.sessionSetCommon(
+            sessionId: sessionId,
+            key: 'fast-auth-restart',
+            value: jsonEncode({'username': user, 'password': pwCtl.text}));
+        pwCtl.clear();
+        setState(() => phase = 'verifying');
+        startPolling();
+      } else {
+        bind.sessionRestartRemoteDevice(sessionId: sessionId);
+        closeDialog();
+      }
+    }
+
+    Widget status() {
+      switch (phase) {
+        case 'verifying':
+          return Row(children: [
+            const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2)),
+            const SizedBox(width: 10),
+            Flexible(child: Text(translate('fast_restart_verifying'))),
+          ]);
+        case 'accepted':
+          return Row(children: [
+            const Icon(Icons.check_circle, color: Colors.green),
+            const SizedBox(width: 10),
+            Flexible(child: Text(translate('fast_restart_accepted'))),
+          ]);
+        default:
+          final text = phase == 'timeout'
+              ? 'fast_restart_timeout'
+              : phase == 'not_permitted'
+                  ? 'fast_restart_not_permitted'
+                  : 'fast_restart_failed_generic';
+          return Row(children: [
+            const Icon(Icons.error, color: Colors.redAccent),
+            const SizedBox(width: 10),
+            Flexible(child: Text(translate(text))),
+          ]);
+      }
+    }
+
+    return CustomAlertDialog(
+      title: Row(children: [
+        Icon(Icons.warning_rounded, color: Colors.redAccent, size: 28),
+        Flexible(
+            child: Text(translate("Restart remote device"))
+                .paddingOnly(left: 10)),
+      ]),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text("${pi.username}@${pi.hostname}($id)"),
+            const SizedBox(height: 8),
+            if (phase.isNotEmpty) status(),
+            if (phase.isEmpty) ...[
+              RadioListTile<bool>(
+                contentPadding: EdgeInsets.zero,
+                value: true,
+                groupValue: secure,
+                onChanged: (v) => setState(() => secure = true),
+                title: Text(translate('fast_restart_secure')),
+                subtitle: Text(translate('fast_restart_secure_tip')),
+              ),
+              RadioListTile<bool>(
+                contentPadding: EdgeInsets.zero,
+                value: false,
+                groupValue: secure,
+                onChanged: (v) => setState(() => secure = false),
+                title: Text(translate('fast_restart_normal')),
+                subtitle: Text(translate('fast_restart_normal_tip')),
+              ),
+            ],
+            if (phase.isEmpty && secure) ...[
+              // The theme floats the label above the field's border, outside
+              // its box: without room above, it overlaps the radio subtitle
+              // and the field before it.
+              const SizedBox(height: 16),
+              TextField(
+                controller: userCtl,
+                decoration: InputDecoration(
+                    labelText: translate('fast_restart_mac_user'),
+                    errorText: userErr),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: pwCtl,
+                obscureText: hidePw,
+                autofocus: true,
+                onSubmitted: (_) => submit(),
+                decoration: InputDecoration(
+                  labelText: translate('fast_restart_mac_password'),
+                  errorText: pwErr,
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                        hidePw ? Icons.visibility_off : Icons.visibility),
+                    onPressed: () => setState(() => hidePw = !hidePw),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(translate('fast_restart_pw_note'),
+                  style: const TextStyle(fontSize: 12, color: Colors.grey)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        if (phase.isEmpty || phase == 'verifying')
+          dialogButton("Cancel",
+              icon: Icon(Icons.close_rounded),
+              onPressed: closeDialog,
+              isOutline: true),
+        if (phase != 'verifying')
+          dialogButton("OK",
+              icon: Icon(Icons.done_rounded), onPressed: submit),
+      ],
+      onCancel: closeDialog,
+      onSubmit: submit,
+    );
+  });
 }
 
 showSetOSPassword(

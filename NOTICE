@@ -7,7 +7,7 @@ It is NOT affiliated with, endorsed by, or supported by RustDesk or Purslane Ltd
 only to describe the software this work derives from.
 
 Upstream:  https://github.com/rustdesk/rustdesk
-Baseline:  v1.4.9 (commit 11190fa); this fork's own version: 1.5.0
+Baseline:  v1.4.9 (commit 11190fa); this fork's own version: 1.9.0
 License:   GNU Affero General Public License v3.0 (unchanged from upstream)
 
 Modifications made in this fork (summary; see README.md for detail):
@@ -23,6 +23,16 @@ Modifications made in this fork (summary; see README.md for detail):
   * Quality monitor shows whether the session is direct or relayed.
   * Windows installer file name can carry a port.
   * Product renamed to FastRustDesk.
+  * macOS virtual displays (CGVirtualDisplay) for headless Macs (1.5).
+  * Device API client, Wake-on-LAN, FileVault safe restart, access log and
+    alerts, Mac privacy screen, second-screen mode (1.6).
+  * Updates distributed by the self-hosted server, verified against a release
+    key compiled in at build time; upstream's update check disabled (1.7).
+  * Account/device API over HTTPS with optional compiled-in CA, sealed login,
+    rendezvous proofs for same-account access (1.8).
+  * Private-address candidates, KCP over UDP with FEC, measured path choice,
+    reworked bitrate/frame-rate/resolution control, device names; "Change ID"
+    hidden (1.9).
 
 Per AGPL-3.0 section 5, this file and README.md carry prominent notice that the
 work is modified and what was changed. Modified source files additionally carry

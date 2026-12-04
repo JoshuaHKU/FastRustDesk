@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
+import 'package:flutter_hbb/common/widgets/fast_features.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
@@ -416,12 +417,19 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb) service(),
+        // LOCAL FORK (110): the name this device reports to the server.
+        if (!isWeb && !bind.isOutgoingOnly())
+          _Card(title: 'fast_device_name', children: [
+            const FastDeviceNameField().marginOnly(left: _kContentHMargin)
+          ]),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
         if (!isWeb) WaylandCard(),
+        // FastRustDesk 1.7.0: hidden unless built with a release key.
+        if (isDesktop) const FastUpdateSettings(),
         other()
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
@@ -891,10 +899,44 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                 if (!isChangeIdDisabled())
                   _Card(title: 'ID', children: [changeId()]),
                 more(context),
+                fastSecurity(context),
               ]),
             ),
           ],
         )).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  /// FastRustDesk 1.6.0 (FastRustDesk-DESIGN-v1.6.md 3.4, 6.2).
+  Widget fastSecurity(BuildContext context) {
+    final enabled = !locked;
+    final notice = TextEditingController(
+        text: bind.mainGetOptionSync(key: 'fast-privacy-notice'));
+    return _Card(title: 'fast_security_extras', children: [
+      _OptionCheckBox(context, 'fast_opt_wake_proxy', 'fast-wake-proxy',
+          enabled: enabled),
+      if (isMacOS)
+        _OptionCheckBox(
+            context, 'fast_opt_lock_on_end', 'fast-privacy-lock-on-end',
+            enabled: enabled),
+      if (isMacOS)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+          child: TextField(
+            enabled: enabled,
+            controller: notice,
+            maxLines: 2,
+            decoration: InputDecoration(
+              isDense: true,
+              labelText: translate('fast_opt_notice_text'),
+              hintText: translate('fast_opt_notice_hint'),
+            ),
+            onSubmitted: (v) =>
+                bind.mainSetOption(key: 'fast-privacy-notice', value: v.trim()),
+            onTapOutside: (_) => bind.mainSetOption(
+                key: 'fast-privacy-notice', value: notice.text.trim()),
+          ),
+        ),
+    ]);
   }
 
   Widget tfa() {
@@ -2116,6 +2158,15 @@ class _AccountState extends State<_Account> {
       controller: scrollController,
       children: [
         _Card(title: 'Account', children: [accountAction(), useInfo()]),
+        // FastRustDesk 1.6.0: needs FastRDServer 1.6.0 and a signed-in account.
+        Obx(() => Offstage(
+              offstage: gFFI.userModel.userName.value.isEmpty,
+              child: _Card(title: 'fast_records_and_alerts', children: [
+                _Button('fast_access_records', () => showAccessRecordsDialog()),
+                _Button('fast_notify_settings', showNotifySettingsDialog),
+                _Button('fast_blacklist', showBlacklistDialog),
+              ]),
+            )),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -3240,6 +3291,8 @@ class _MacVirtualDisplays extends StatefulWidget {
 
 class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
   Map<String, dynamic>? _status;
+  // D17: why vdisplay-status failed ("" = no answer), null when it answered.
+  String? _unavailable;
   String _error = '';
   bool _busy = false;
   Timer? _timer;
@@ -3262,9 +3315,15 @@ class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
     final s = await bind.mainGetCommon(key: 'vdisplay-status');
     if (!mounted) return;
     if (s.startsWith('ERR:') || s.isEmpty) {
-      setState(() => _status = null);
+      // D17: keep the card and say why (with a retry), instead of hiding it.
+      setState(() {
+        _status = null;
+        _unavailable = s.startsWith('ERR:') ? s.substring(4) : '';
+      });
+      if (s.isNotEmpty) debugPrint('vdisplay-status: $s');
       return;
     }
+    _unavailable = null;
     try {
       setState(() => _status = json.decode(s) as Map<String, dynamic>);
     } catch (_) {}
@@ -3287,6 +3346,19 @@ class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
   @override
   Widget build(BuildContext context) {
     final st = _status;
+    if (st == null && _unavailable != null && isMacOS) {
+      return _Card(title: 'mac_vd_title', children: [
+        Text(
+                '${translate('mac_vd_service_unavailable')}: ${translate(_unavailable!.contains('does not support') ? 'mac_vd_reason_old_server' : 'mac_vd_reason_no_service')}',
+                style: const TextStyle(color: Colors.orange))
+            .marginOnly(left: _kContentHMargin),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+              onPressed: _refresh, child: Text(translate('fast_retry'))),
+        ).marginOnly(left: _kContentHMargin, top: 6),
+      ]);
+    }
     if (st == null) return Offstage();
     if (st['supported'] != true) {
       return _Card(title: 'mac_vd_title', children: [
@@ -3342,7 +3414,8 @@ class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
       ]).marginOnly(left: _kContentHMargin),
       const Divider(),
       if (slots.isEmpty)
-        Text(translate('mac_vd_none'), style: const TextStyle(color: Colors.grey))
+        Text(translate('mac_vd_none'),
+                style: const TextStyle(color: Colors.grey))
             .marginOnly(left: _kContentHMargin),
       ...slots.map((s) => _slotRow(context, s)),
       Row(children: [
@@ -3356,7 +3429,9 @@ class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
         const SizedBox(width: 12),
         if (_busy)
           const SizedBox(
-              width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2)),
         Expanded(
             child: Text(_error,
                 style: const TextStyle(color: Colors.red),
@@ -3385,7 +3460,9 @@ class _MacVirtualDisplaysState extends State<_MacVirtualDisplays> {
       Tooltip(
         message: persistent && active
             ? translate('mac_vd_persistent_tip')
-            : (active ? translate('mac_vd_turn_off') : translate('mac_vd_turn_on')),
+            : (active
+                ? translate('mac_vd_turn_off')
+                : translate('mac_vd_turn_on')),
         child: Switch(
           value: active,
           onChanged: _busy || (persistent && active)

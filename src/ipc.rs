@@ -139,6 +139,23 @@ pub async fn connect_service(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnC
     connect(ms_timeout, crate::POSTFIX_SERVICE).await
 }
 
+/// A string that never shows up in `{:?}` output (Data derives Debug and is logged).
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum FS {
@@ -362,6 +379,61 @@ pub enum Data {
     FS(FS),
     Test,
     SyncConfig(Option<Box<(Config, Config2)>>),
+    /// FastRustDesk 1.6.0 (macOS): user `--server` -> root service, arm a one-time
+    /// FileVault unlock and restart (fast_restart.rs). Only accepted on `_service`.
+    FastAuthRestart {
+        username: Secret,
+        password: Secret,
+    },
+    FastAuthRestartResult {
+        ok: bool,
+        error: String,
+    },
+    /// FastRustDesk 1.7.0: main window -> `--server`: "state" | "check" |
+    /// "install" | "skip" (fast_update::ipc_command). Answered with FastUpdateState.
+    FastUpdate(String),
+    FastUpdateState(String),
+    /// FastRustDesk 1.7.0 (macOS): user `--server` -> root service, install a
+    /// downloaded release. The root side re-verifies everything
+    /// (fast_update::install_as_root). Only accepted on `_service`.
+    FastUpdateInstall {
+        manifest: String,
+        sig: String,
+        path: String,
+        /// The user clicked "update now" (warned that sessions will close):
+        /// skip the root updater's active-session guard.
+        #[serde(default)]
+        interrupt: bool,
+    },
+    FastUpdateInstallResult {
+        ok: bool,
+        error: String,
+    },
+    /// FastRustDesk 1.8 (D15, macOS): user `--server` -> root service, "this build
+    /// reached the server". Root writes the update health marker under /var/run
+    /// (fast_update::write_root_health). Only accepted on `_service`.
+    FastHealth {
+        build: i64,
+    },
+    FastHealthResult {
+        ok: bool,
+        error: String,
+    },
+    /// FastRustDesk 1.8 (D12): main window -> `--server`, bind / unbind this
+    /// device to the signed-in account (fast_api::bind). Answered with FastBindResult.
+    FastBind {
+        action: String,
+        token: Secret,
+        seq: u64,
+    },
+    FastBindResult {
+        ok: bool,
+        bound: bool,
+        error: String,
+        /// The server's `bind_seq_stored` (r2).
+        #[serde(default)]
+        stored: u64,
+    },
     #[cfg(target_os = "windows")]
     ClipboardFile(ClipboardFile),
     ClipboardFileEnabled(bool),
@@ -594,6 +666,74 @@ pub async fn start(postfix: &str) -> ResultType<()> {
                                     if postfix == crate::POSTFIX_SERVICE {
                                         if matches!(&data, Data::SyncConfig(_)) {
                                             handle(data, &mut stream).await;
+                                        } else if cfg!(target_os = "macos")
+                                            && matches!(&data, Data::FastUpdateInstall { .. })
+                                        {
+                                            // FastRustDesk 1.7.0, same peer checks as below.
+                                            #[cfg(target_os = "macos")]
+                                            if let Data::FastUpdateInstall { manifest, sig, path, interrupt } = data {
+                                                let r = hbb_common::tokio::task::spawn_blocking(move || {
+                                                    crate::fast_update::install_as_root(&manifest, &sig, &path, interrupt)
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(e.to_string()));
+                                                if let Err(e) = &r {
+                                                    log::error!("fast_update: root install refused: {e}");
+                                                }
+                                                allow_err!(
+                                                    stream
+                                                        .send(&Data::FastUpdateInstallResult {
+                                                            ok: r.is_ok(),
+                                                            error: r.err().unwrap_or_default(),
+                                                        })
+                                                        .await
+                                                );
+                                            }
+                                        } else if cfg!(target_os = "macos")
+                                            && matches!(&data, Data::FastHealth { .. })
+                                        {
+                                            // FastRustDesk 1.8 (D15), same peer checks as above.
+                                            #[cfg(target_os = "macos")]
+                                            if let Data::FastHealth { build } = data {
+                                                let r = crate::fast_update::write_root_health(build);
+                                                if let Err(e) = &r {
+                                                    log::warn!("fast_update: health marker refused: {e}");
+                                                }
+                                                allow_err!(
+                                                    stream
+                                                        .send(&Data::FastHealthResult {
+                                                            ok: r.is_ok(),
+                                                            error: r.err().unwrap_or_default(),
+                                                        })
+                                                        .await
+                                                );
+                                            }
+                                        } else if cfg!(target_os = "macos")
+                                            && matches!(&data, Data::FastAuthRestart { .. })
+                                        {
+                                            // FastRustDesk 1.6.0. Same peer checks as
+                                            // SyncConfig (authorize_service_scoped_ipc_connection
+                                            // above): only our own binary, run by the console
+                                            // user or root, gets this far.
+                                            #[cfg(target_os = "macos")]
+                                            if let Data::FastAuthRestart { mut username, mut password } = data {
+                                                let r = hbb_common::tokio::task::spawn_blocking(move || {
+                                                    crate::fast_restart::run_as_root(
+                                                        std::mem::take(&mut username.0),
+                                                        std::mem::take(&mut password.0),
+                                                    )
+                                                })
+                                                .await
+                                                .unwrap_or_else(|e| Err(e.to_string()));
+                                                allow_err!(
+                                                    stream
+                                                        .send(&Data::FastAuthRestartResult {
+                                                            ok: r.is_ok(),
+                                                            error: r.err().unwrap_or_default(),
+                                                        })
+                                                        .await
+                                                );
+                                            }
                                         } else {
                                             log::warn!(
                                                 "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
@@ -817,6 +957,29 @@ async fn handle(data: Data, stream: &mut Connection) {
                 crate::username(),
             );
             allow_err!(stream.send(&Data::SystemInfo(Some(info))).await);
+        }
+        Data::FastUpdate(cmd) => {
+            let s = crate::fast_update::ipc_command(&cmd);
+            allow_err!(stream.send(&Data::FastUpdateState(s)).await);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::FastBind { action, token, seq } => {
+            let r = crate::hbbs_http::fast_api::bind(&action, &token.0, seq).await;
+            drop(token);
+            if let Err(e) = &r {
+                log::warn!("fast bind ({action}, seq {seq}) failed: {e}");
+            }
+            let (bound, stored) = *r.as_ref().unwrap_or(&(false, 0));
+            allow_err!(
+                stream
+                    .send(&Data::FastBindResult {
+                        ok: r.is_ok(),
+                        bound,
+                        stored,
+                        error: r.err().map(|e| e.to_string()).unwrap_or_default(),
+                    })
+                    .await
+            );
         }
         Data::ClickTime(_) => {
             let t = crate::server::CLICK_TIME.load(Ordering::SeqCst);
@@ -1565,6 +1728,16 @@ where
     pub async fn send(&mut self, data: &Data) -> ResultType<()> {
         let v = serde_json::to_vec(data)?;
         self.inner.send(bytes::Bytes::from(v)).await?;
+        Ok(())
+    }
+
+    /// Like `send`, but the serialized copy is wiped when the codec drops it
+    /// (FastRustDesk 1.8, D08). Not wipeable from here: the frame copy inside the
+    /// codec's write buffer (consumed bytes are advanced past, never exposed) and
+    /// the kernel pipe buffer.
+    pub async fn send_secret(&mut self, data: &Data) -> ResultType<()> {
+        let v = zeroize::Zeroizing::new(serde_json::to_vec(data)?);
+        self.inner.send(Bytes::from_owner(v)).await?;
         Ok(())
     }
 

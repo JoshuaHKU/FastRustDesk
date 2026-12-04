@@ -137,6 +137,8 @@ class UserModel {
 
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
+    await bind.mainSetLocalOption(key: 'fast-rdv-token', value: '');
+    await bind.mainSetLocalOption(key: 'fast-rdv-proof', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
       await gFFI.abModel.reset();
@@ -165,6 +167,12 @@ class UserModel {
       gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: false),
       gFFI.groupModel.pull()
     ]);
+    // LOCAL FORK (109): refresh the device roster -- and through it fill the
+    // address book -- at startup and sign-in, not only when its panel opens.
+    // Not awaited: the sign-in dialog waits on this function, and a slow ID
+    // server must not hold it open.
+    unawaited(gFFI.serverPeersModel.pull(quiet: true));
+    gFFI.serverPeersModel.ensureAutoRefresh();
   }
 
   Future<void> logOut({String? apiServer}) async {
@@ -186,11 +194,43 @@ class UserModel {
     } finally {
       await reset(resetOther: true);
       gFFI.dialogManager.dismissByTag(tag);
+      // D12: unbind even when /api/logout failed.
+      notifyFastBind('unbind');
     }
+  }
+
+  /// FastRustDesk 1.8: keep the credentials of a successful login. The
+  /// rdv_token is what signalling carries (D19); then bind this device (D12).
+  static Future<void> storeLoginTokens(LoginResponse resp) async {
+    await bind.mainSetLocalOption(
+        key: 'access_token', value: resp.access_token ?? '');
+    await bind.mainSetLocalOption(
+        key: 'fast-rdv-token', value: resp.rdv_token ?? '');
+    // D19 step 2: send one-time proofs instead of the raw rdv token.
+    await bind.mainSetLocalOption(
+        key: 'fast-rdv-proof', value: resp.rdv_proof == 'p1' ? 'p1' : '');
+    notifyFastBind('bind');
+  }
+
+  /// D12: bind / unbind this device right away (desktop: via `--server`, which
+  /// holds the device key). Fire and forget: the intent is recorded first and
+  /// replayed on the signed heartbeat until the server confirms it.
+  static void notifyFastBind(String action) {
+    // iOS is never a controlled device; Android binds in-process.
+    if (isWeb || isIOS) return;
+    bind.mainGetCommon(key: 'fast-bind:$action').then((r) {
+      debugPrint('fast-bind $action: $r');
+    }).catchError((e) {
+      debugPrint('fast-bind $action failed: $e');
+    });
   }
 
   /// throw [RequestException]
   Future<LoginResponse> login(LoginRequest loginRequest) async {
+    // FastRustDesk 1.8 (D02): with a server key the request is sealed to it.
+    if (!isWeb && (await bind.mainGetOption(key: 'key')).isNotEmpty) {
+      return _loginSealed(loginRequest);
+    }
     final url = await bind.mainGetApiServer();
     final resp = await http.post(Uri.parse('$url/api/login'),
         body: jsonEncode(loginRequest.toJson()));
@@ -213,6 +253,18 @@ class UserModel {
       throw RequestException(0, body['error']);
     }
 
+    return getLoginResponseFromAuthBody(body);
+  }
+
+  Future<LoginResponse> _loginSealed(LoginRequest loginRequest) async {
+    final raw =
+        await bind.mainFastLogin(reqJson: jsonEncode(loginRequest.toJson()));
+    final Map<String, dynamic> body = jsonDecode(raw);
+    final error = body['error'];
+    if (error != null) {
+      throw RequestException(0,
+          error == 'Stale request' ? 'fast_err_stale_request' : '$error');
+    }
     return getLoginResponseFromAuthBody(body);
   }
 

@@ -9,6 +9,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
 import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/common/widgets/fast_features.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
@@ -52,6 +53,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   final RxBool _editHover = false.obs;
   final RxBool _block = false.obs;
+  // FastRustDesk 1.7.0: the update banner stays usable while the page is
+  // blocked under remote control (a follower of it is drawn above the mask).
+  final LayerLink _updateLink = LayerLink();
 
   final GlobalKey _childKey = GlobalKey();
 
@@ -71,8 +75,23 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget _buildBlock({required Widget child}) {
+    final paneWidth = bind.isIncomingOnly() ? 280.0 : 200.0;
     return buildRemoteBlock(
-        block: _block, mask: true, use: canBeBlocked, child: child);
+        block: _block,
+        mask: true,
+        use: canBeBlocked,
+        child: child,
+        above: Positioned(
+            left: 0,
+            top: 0,
+            child: Obx(() => _block.value
+                ? CompositedTransformFollower(
+                    link: _updateLink,
+                    showWhenUnlinked: false,
+                    child: SizedBox(
+                        width: paneWidth, child: const FastUpdateBanner()),
+                  )
+                : const SizedBox.shrink())));
   }
 
   Widget buildLeftPane(BuildContext context) {
@@ -90,8 +109,19 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         child: loadLogo(),
       ),
       buildTip(context),
+      // LOCAL FORK (110): the device name, above the ID it labels.
+      if (!isOutgoingOnly)
+        const FastDeviceNameLabel()
+            .marginOnly(left: 20, right: 11, bottom: 2),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      // FastRustDesk 1.7.0: newer build offered by the self-hosted server.
+      CompositedTransformTarget(
+        link: _updateLink,
+        child: SizedBox(
+            width: isIncomingOnly ? 280.0 : 200.0,
+            child: const FastUpdateBanner()),
+      ),
       FutureBuilder<Widget>(
         future: Future.value(
             Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),

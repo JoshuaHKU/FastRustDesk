@@ -1139,7 +1139,34 @@ fn validate_update_tree(path: &Path, framework_root: Option<&Path>) -> ResultTyp
 /// Performs a silent update from a DMG file without any osascript dialog.
 /// Must be called from a process running as root (e.g. the service binary).
 pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> ResultType<()> {
+    update_bundle_as_root(dmg_path, false, expected_version, None, false)
+}
+
+/// FastRustDesk 1.7.0: same transaction from a `ditto -c -k --keepParent` zip
+/// that fast_update.rs has already verified, plus a health check: before the
+/// backup is deleted, the new build must have the root service write `build`
+/// into `/var/run/<app>/health` (after a heartbeat with the server, D15) within
+/// fast_update::HEALTH_SECS, or the EXIT trap rolls back to the old bundle.
+/// `interrupt`: the user chose "update now" knowing sessions will close, so the
+/// active-session guards are skipped (push / unattended installs keep them).
+pub fn update_from_zip_as_root(
+    zip_path: &str,
+    expected_version: &str,
+    build: i64,
+    interrupt: bool,
+) -> ResultType<()> {
+    update_bundle_as_root(zip_path, true, expected_version, Some(build), interrupt)
+}
+
+fn update_bundle_as_root(
+    dmg_path: &str,
+    is_zip: bool,
+    expected_version: &str,
+    health_build: Option<i64>,
+    interrupt: bool,
+) -> ResultType<()> {
     let app_name = crate::get_app_name();
+    let busy = || !interrupt && !crate::updater::has_no_active_conns_ipc();
     if app_name.is_empty()
         || !app_name
             .bytes()
@@ -1167,11 +1194,21 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
 
     log::info!("[root-update] Starting silent root update from {}", dmg_path);
     // Check sessions before extracting to avoid unnecessary work
-    if !crate::updater::has_no_active_conns_ipc() {
+    if busy() {
         bail!("[root-update] Active session detected, deferring update.");
     }
-    // Extract DMG to temp dir
-    extract_dmg_into_existing_dir(dmg_path, &tmp_dir)?;
+    // Extract DMG (or, for FastRustDesk updates, the zip) to temp dir
+    if is_zip {
+        let st = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k", dmg_path, &tmp_dir])
+            .status()?;
+        if !st.success() {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            bail!("[root-update] ditto could not extract the update zip");
+        }
+    } else {
+        extract_dmg_into_existing_dir(dmg_path, &tmp_dir)?;
+    }
     let src_app = format!("{}/{}.app", tmp_dir, app_name);
     log::info!("[root-update] DMG extracted to {}", tmp_dir);
     validate_update_tree(Path::new(&src_app), None)?;
@@ -1270,7 +1307,7 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // directly from /tmp while ensuring the plist matches the new release.
 
     // Final session check after extraction — minimize race window
-    if !crate::updater::has_no_active_conns_ipc() {
+    if busy() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         bail!("[root-update] Active session detected after extraction, deferring update.");
     }
@@ -1279,7 +1316,7 @@ pub fn update_from_dmg_as_root(dmg_path: &str, expected_version: &str) -> Result
     // snapshot. The final IPC check then happens after the delay and as close
     // as possible to stopping those exact launchd domains.
     std::thread::sleep(std::time::Duration::from_secs(3));
-    if !crate::updater::has_no_active_conns_ipc() {
+    if busy() {
         bail!("[root-update] active session started before update launch");
     }
     let logged_in_uids = get_logged_in_uids();
@@ -1753,6 +1790,7 @@ if ! bootstrap_agents || ! agent_ready; then
     echo "[root-update] CRITICAL: agent bootstrap failed, rolling back" >> {tmp_dir}/rustdesk_root_update.log
     exit 1
 fi
+{health_check}
 # Recheck daemon liveness after the agent is restored and immediately before
 # deleting the only rollback bundle.
 if ! daemon_snapshot_stable || ! agent_snapshot_stable; then
@@ -1782,6 +1820,38 @@ rm -rf {tmp_dir}
         agent_label = agent_label,
         daemon_plist_bak = daemon_plist_bak,
         agent_plist_bak = agent_plist_bak,
+        health_check = match health_build {
+            // FastRustDesk 1.7.0: wait until the new build has reached the server.
+            // 1.8 (D15): only the marker the new root service writes counts:
+            // /var/run/<app>/health, a regular root-owned file in a root-owned
+            // directory that is not a symlink. The per-user /tmp marker of 1.7
+            // could be written by any process of that user.
+            Some(build) => format!(
+                r#"health_ok=0
+health_dir=/var/run/{app}
+health_file=$health_dir/health
+for _ in $(/usr/bin/seq 1 {secs}); do
+    if [ -d "$health_dir" ] && [ ! -L "$health_dir" ] && [ -f "$health_file" ] && [ ! -L "$health_file" ] \
+        && [ "$(/usr/bin/stat -f %u "$health_dir")" = "0" ] && [ "$(/usr/bin/stat -f %u "$health_file")" = "0" ] \
+        && [ "$(cat "$health_file" 2>/dev/null)" = "{build}" ]; then
+        health_ok=1
+        break
+    fi
+    sleep 1
+done
+if [ "$health_ok" -ne 1 ]; then
+    echo "[root-update] CRITICAL: build {build} did not reach the server within {secs}s, rolling back" >> {tmp}/rustdesk_root_update.log
+    cp {tmp}/rustdesk_root_update.log /var/log/{app}-update-failed.log 2>/dev/null || true
+    exit 1
+fi
+echo "[root-update] build {build} healthy" >> {tmp}/rustdesk_root_update.log"#,
+                secs = crate::fast_update::HEALTH_SECS,
+                app = app_name,
+                build = build,
+                tmp = tmp_dir,
+            ),
+            None => String::new(),
+        },
     );
 
     {
@@ -1815,7 +1885,7 @@ rm -rf {tmp_dir}
     if get_logged_in_uids() != logged_in_uids {
         bail!("[root-update] GUI session set changed before update launch");
     }
-    if !crate::updater::has_no_active_conns_ipc() {
+    if busy() {
         bail!("[root-update] active session started before update launch");
     }
     if let Err(err) = Command::new("/bin/bash")

@@ -404,8 +404,42 @@ static bool RestoreAllGammas() {
     return allSuccess;
 }
 
+// FastRustDesk 1.6.0 (FastRustDesk-DESIGN-v1.6.md 6.2):
+// - our virtual displays (vendor 0x4652, src/vdisplay.rs) have no panel to hide and
+//   may not take a gamma table, which used to fail privacy mode as a whole;
+// - in "notice" mode the physical screens show a notice window instead of going
+//   black, so no gamma is touched at all.
+static const uint32_t kFastVirtualDisplayVendor = 0x4652;
+static bool g_privacyUseGamma = true;
+
+static bool IsFastVirtualDisplay(CGDirectDisplayID d) {
+    return CGDisplayVendorNumber(d) == kFastVirtualDisplayVendor;
+}
+
+// Online displays privacy mode acts on: everything but our virtual displays.
+static std::vector<CGDirectDisplayID> PrivacyTargetDisplays() {
+    uint32_t count = 0;
+    CGGetOnlineDisplayList(0, NULL, &count);
+    std::vector<CGDirectDisplayID> all(count);
+    CGGetOnlineDisplayList(count, all.data(), &count);
+    all.resize(count);
+    std::vector<CGDirectDisplayID> out;
+    for (CGDirectDisplayID d : all) {
+        if (!IsFastVirtualDisplay(d)) out.push_back(d);
+    }
+    return out;
+}
+
+extern "C" void MacSetPrivacyUseGamma(bool use) {
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    g_privacyUseGamma = use;
+}
+
 // Helper function to apply blackout to a single display
 static bool ApplyBlackoutToDisplay(CGDirectDisplayID display) {
+    if (!g_privacyUseGamma || IsFastVirtualDisplay(display)) {
+        return true;
+    }
     uint32_t capacity = CGDisplayGammaTableCapacity(display);
     if (capacity > 0) {
         std::vector<CGGammaValue> zeros(capacity, 0.0f);
@@ -452,13 +486,8 @@ static void ScheduleAsyncPrivacyModeShutdown(const char* reason) {
 // Helper function to apply blackout to all online displays.
 // Must be called while holding g_privacyModeMutex.
 static void ApplyBlackoutToAllDisplays() {
-    uint32_t onlineCount = 0;
-    CGGetOnlineDisplayList(0, NULL, &onlineCount);
-    std::vector<CGDirectDisplayID> onlineDisplays(onlineCount);
-    CGGetOnlineDisplayList(onlineCount, onlineDisplays.data(), &onlineCount);
-    
-    for (uint32_t i = 0; i < onlineCount; i++) {
-        ApplyBlackoutToDisplay(onlineDisplays[i]);
+    for (CGDirectDisplayID d : PrivacyTargetDisplays()) {
+        ApplyBlackoutToDisplay(d);
     }
 }
 
@@ -508,16 +537,14 @@ static void RunBlackoutMonitor() {
         uint64_t effectiveEndTime = g_lastReconfigTimestamp + DISPLAY_RECONFIG_MONITOR_DURATION_MS;
         
         // Check all displays and reapply blackout if any has been restored
-        uint32_t onlineCount = 0;
-        CGGetOnlineDisplayList(0, NULL, &onlineCount);
-        std::vector<CGDirectDisplayID> onlineDisplays(onlineCount);
-        CGGetOnlineDisplayList(onlineCount, onlineDisplays.data(), &onlineCount);
-        
+        // (FastRustDesk: only the ones we black out, and not in notice mode).
         bool needsReapply = false;
-        for (uint32_t i = 0; i < onlineCount; i++) {
-            if (!IsDisplayBlackedOut(onlineDisplays[i])) {
-                needsReapply = true;
-                break;
+        if (g_privacyUseGamma) {
+            for (CGDirectDisplayID d : PrivacyTargetDisplays()) {
+                if (!IsDisplayBlackedOut(d)) {
+                    needsReapply = true;
+                    break;
+                }
             }
         }
         
@@ -817,11 +844,10 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         // 2. Register display reconfiguration callback to handle hot-plug events
         CGDisplayRegisterReconfigurationCallback(DisplayReconfigurationCallback, NULL);
 
-        // 3. Gamma Blackout
-        uint32_t count = 0;
-        CGGetOnlineDisplayList(0, NULL, &count);
-        std::vector<CGDirectDisplayID> displays(count);
-        CGGetOnlineDisplayList(count, displays.data(), &count);
+        // 3. Gamma Blackout (skipped in notice mode; virtual displays excluded)
+        std::vector<CGDirectDisplayID> displays =
+            g_privacyUseGamma ? PrivacyTargetDisplays() : std::vector<CGDirectDisplayID>();
+        uint32_t count = (uint32_t)displays.size();
 
         uint32_t blackoutSuccessCount = 0;
         uint32_t blackoutAttemptCount = 0;

@@ -1179,6 +1179,29 @@ pub fn main_http_request(url: String, method: String, body: Option<String>, head
     http_request(url, method, body, header)
 }
 
+/// FastRustDesk 1.8 (D02): sealed `/api/login`. Answers the server's usual JSON
+/// (with `rdv_token`) or `{"error": ...}`. A dedicated entry point, so the
+/// request never travels inside a generic key string that might get logged.
+pub fn main_fast_login(req_json: String) -> String {
+    let rt = match hbb_common::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut req_json = req_json;
+            zeroize::Zeroize::zeroize(&mut req_json);
+            return serde_json::json!({ "error": err.to_string() }).to_string();
+        }
+    };
+    rt.block_on(crate::hbbs_http::fast_auth::login_sealed(req_json))
+}
+
+/// FastRustDesk 1.8 (D01): PEM of the compiled-in private API CA, or "".
+pub fn main_get_api_ca() -> SyncReturn<String> {
+    SyncReturn(crate::hbbs_http::api_ca_pem().to_owned())
+}
+
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
     SyncReturn(get_local_option(key))
 }
@@ -2863,6 +2886,74 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if let Some(cmd) = key.strip_prefix("fast-update:") {
+        // FastRustDesk 1.7.0: state / check / install / skip, answered by the
+        // `--server` process over IPC (fast_update.rs). Runs its own runtime.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let cmd = cmd.to_owned();
+            return std::thread::spawn(move || crate::fast_update::gui_command(&cmd))
+                .join()
+                .unwrap_or_default();
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = cmd;
+            return r#"{"enabled":false}"#.to_owned();
+        }
+    } else if let Some(action) = key.strip_prefix("fast-bind:") {
+        // FastRustDesk 1.8 (D12): "bind" after login, "unbind" after logout; sent by
+        // the `--server` process, which holds the device key.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let action = action.to_owned();
+            return std::thread::spawn(move || crate::hbbs_http::fast_api::gui_bind(&action))
+                .join()
+                .unwrap_or_default();
+        }
+        // r2: Android binds in-process; the app holds the device key and heartbeats.
+        #[cfg(target_os = "android")]
+        {
+            let action = action.to_owned();
+            return std::thread::spawn(move || crate::hbbs_http::fast_api::local_bind(&action))
+                .join()
+                .unwrap_or_default();
+        }
+        // iOS is never a controlled device: no device API, nothing to bind.
+        #[cfg(target_os = "ios")]
+        {
+            let _ = action;
+            return serde_json::json!({ "error": "unsupported" }).to_string();
+        }
+    } else if key == "fast-caps-refresh" {
+        // FastRustDesk 1.8 (D17 / D19 step 2): once per window start, in the
+        // background; see fast_api::refresh_caps_in_background.
+        #[cfg(not(target_os = "ios"))]
+        crate::hbbs_http::fast_api::refresh_caps_in_background();
+        return String::new();
+    } else if let Some(req) = key.strip_prefix("fast-user-api:") {
+        // FastRustDesk 1.6.0: access records, remote wake, notifications and the
+        // blacklist all go through hbbs_http/fast_api.rs::user_api. Same reasoning
+        // as "server-peers" below for the runtime and the generic entry point.
+        #[cfg(not(target_os = "ios"))]
+        {
+            let rt = match hbb_common::tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => return serde_json::json!({ "error": err.to_string() }).to_string(),
+            };
+            return rt
+                .block_on(crate::hbbs_http::fast_api::user_api(req))
+                .to_string();
+        }
+        #[cfg(target_os = "ios")]
+        return serde_json::json!({ "error": "unsupported" }).to_string();
+    } else if key == "fast-hostname" {
+        // 110: the hostname, shown as the placeholder (and fallback) for the
+        // device name in Settings -> General.
+        return crate::common::hostname();
     } else if key == "server-peers" {
         // LOCAL FORK: device list from the ID server, as JSON.
         //
@@ -2902,6 +2993,7 @@ pub fn main_get_common(key: String) -> String {
                                 "last_reg_ms": p.last_reg_ms,
                                 "hostname": p.hostname,
                                 "platform": p.platform,
+                                "name": p.name,
                             })
                         })
                         .collect();
@@ -3101,6 +3193,20 @@ pub fn session_set_common(session_id: SessionID, key: String, value: String) {
             s.continue_insecure_connection(value == "Y");
             return;
         }
+        // FastRustDesk 1.6.0: {"username","password"} for a secure restart. Goes
+        // through this generic entry so no bridge function has to be generated.
+        if key == "fast-auth-restart" {
+            let value = zeroize::Zeroizing::new(value);
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&value) {
+                let mut take = |k: &str| match v.get_mut(k) {
+                    Some(serde_json::Value::String(x)) => std::mem::take(x),
+                    _ => String::new(),
+                };
+                let (username, password) = (take("username"), take("password"));
+                s.fast_auth_restart(username, password);
+            }
+            return;
+        }
     }
 }
 
@@ -3115,11 +3221,19 @@ pub fn session_get_common_sync(
 pub fn session_get_common(
     session_id: SessionID,
     key: String,
-    #[allow(unused_variables)] param: String,
+    param: String,
 ) -> Option<String> {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
+        } else if key == "fast-auth-restart-state" {
+            s.lc.read().unwrap().fast_auth_restart_state.clone()
+        } else if key == "fast-view-size" {
+            // 1.9 b108: set, not get; see `fast_set_view_size`.
+            if let Ok(v) = param.parse::<i32>() {
+                s.fast_set_view_size(v);
+            }
+            "".to_owned()
         } else {
             "".to_owned()
         };

@@ -2062,6 +2062,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return _SubmenuButton(
       ffi: widget.ffi,
       menuChildren: <Widget>[
+            _transmitResolutionItem(),
             _OriginalResolutionMenuButton(context, showOriginalBtn),
             _FitLocalResolutionMenuButton(context, showFitLocalBtn),
             _customResolutionMenuButton(context, isVirtualDisplay),
@@ -2069,6 +2070,26 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
           ] +
           _supportedResolutionMenuButtons(),
       child: Text(translate("Resolution")),
+    );
+  }
+
+  // 1.9 b107: the menu lists the remote display's modes; say so when the host
+  // is sending a smaller picture because the link is short of bandwidth.
+  Widget _transmitResolutionItem() {
+    final f =
+        widget.ffi.qualityMonitorModel.downscaledFrame(pi.currentDisplay);
+    if (f == null) return Offstage();
+    // 1.9 b108: matching the window size we asked for = scaled to the
+    // window, not a bandwidth problem.
+    final view = widget.ffi.canvasModel.fastViewSizeSent;
+    final byWindow = view > 0 && f.$1 >= (view >> 16) * 0.9;
+    return MenuButton(
+      onPressed: null,
+      ffi: widget.ffi,
+      child: Text(
+          translate(byWindow ? 'fast_transmit_res_window' : 'fast_transmit_res')
+              .replaceAll('{r}', '${f.$1}x${f.$2}'),
+          style: TextStyle(color: byWindow ? null : Colors.orange)),
     );
   }
 
@@ -2505,6 +2526,16 @@ class _KeyboardMenu extends StatelessWidget {
         onChanged: enabled
             ? (value) async {
                 if (value == null) return;
+                // FastRustDesk 1.6.0: a second screen's "view only" lives in this
+                // session only (fast_features.dart). Unticking it lifts that, and
+                // must not flip the persisted option into the wrong state.
+                if (ffiModel.fastSecondScreenNoInput && !value) {
+                  ffiModel.fastSecondScreenNoInput = false;
+                  final persisted = await bind.sessionGetToggleOption(
+                      sessionId: ffi.sessionId, arg: kOptionToggleViewOnly);
+                  ffiModel.setViewOnly(id, persisted ?? false);
+                  return;
+                }
                 await bind.sessionToggleOption(
                     sessionId: ffi.sessionId, value: kOptionToggleViewOnly);
                 final viewOnly = await bind.sessionGetToggleOption(

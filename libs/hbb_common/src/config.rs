@@ -2325,6 +2325,20 @@ impl LocalConfig {
         option2bool(k, &Self::get_option(k))
     }
 
+    /// FastRustDesk: `set_option` after re-reading the file. Every process keeps
+    /// its own copy of the local config and `store()` writes the whole copy
+    /// back, so a long-running process (the service's `--server`) that writes
+    /// a key would otherwise revert keys another process (the UI) changed in
+    /// the meantime -- e.g. put back an `access_token` the user has since
+    /// replaced by signing in again.
+    pub fn set_option_fresh(k: String, v: String) {
+        {
+            let mut config = LOCAL_CONFIG.write().unwrap();
+            *config = LocalConfig::load();
+        }
+        Self::set_option(k, v);
+    }
+
     pub fn set_option(k: String, v: String) {
         if !is_option_can_save(&OVERWRITE_LOCAL_SETTINGS, &k, &DEFAULT_LOCAL_SETTINGS, &v) {
             let mut config = LOCAL_CONFIG.write().unwrap();

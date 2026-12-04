@@ -13,8 +13,7 @@ use hbb_common::{
     allow_err,
     anyhow::{self, bail},
     config::{
-        self, keys::*, option2bool, use_ws, Config, LocalConfig, CONNECT_TIMEOUT, REG_INTERVAL,
-        RENDEZVOUS_PORT,
+        self, keys::*, option2bool, use_ws, Config, CONNECT_TIMEOUT, REG_INTERVAL, RENDEZVOUS_PORT,
     },
     futures::future::join_all,
     log,
@@ -43,6 +42,7 @@ fn connection_meta(
         control_permissions,
         controlled_context,
         same_account,
+        fast_routed_peer: None,
     }
 }
 
@@ -556,6 +556,14 @@ impl RendezvousMediator {
             rr.relay_server = relay_server.clone();
             rr.set_id(Config::get_id());
         }
+        // FastRustDesk 1.9 (P0-1): the relay is often forced by the server (one
+        // side registered from its LAN, the other not) without any punching, yet
+        // the two may still reach each other privately (VPN): offer candidates
+        // here too, and let the controller race them against the relay.
+        if let Some(o) = crate::fast_candidates::offer(server.clone(), meta.clone(), peer_addr.ip(), CONNECT_TIMEOUT).await {
+            rr.fast_candidates = o.candidates;
+            rr.fast_candidate_secret = o.secret;
+        }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
         crate::create_relay_connection(
@@ -695,7 +703,7 @@ impl RendezvousMediator {
         }
         use hbb_common::protobuf::Enum;
         let nat_type = NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT);
-        let msg_punch = PunchHoleSent {
+        let mut msg_punch = PunchHoleSent {
             socket_addr: ph.socket_addr,
             id: Config::get_id(),
             relay_server,
@@ -704,6 +712,13 @@ impl RendezvousMediator {
             socket_addr_v6,
             ..Default::default()
         };
+        // FastRustDesk 1.9 (P0-1): also listen on our private addresses and tell
+        // the controller (via the server) where, so a VPN / same-network path is
+        // tried alongside the public one. Both punch modes, not the relay path.
+        if let Some(o) = crate::fast_candidates::offer(server.clone(), meta.clone(), peer_addr.ip(), CONNECT_TIMEOUT).await {
+            msg_punch.fast_candidates = o.candidates;
+            msg_punch.fast_candidate_secret = o.secret;
+        }
         if ph.udp_port > 0 {
             peer_addr.set_port(ph.udp_port as u16);
             self.punch_udp_hole(peer_addr, server, msg_punch, meta)
@@ -781,16 +796,9 @@ impl RendezvousMediator {
             // changes and the heartbeat runs every few seconds.
             hostname: crate::common::hostname(),
             platform: crate::common::whoami_platform(),
-            // LOCAL FORK: which account this device belongs to. Read straight from
-            // the local option the login flow writes, so no plumbing is needed
-            // between the Dart UI and here. Empty when signed out, which tells the
-            // server to clear the grouping.
-            // 必须走 LocalConfig：登录是用 LocalConfig::set_option 写的
-            // (hbbs_http/account.rs)，落在 <APP_NAME>_local.toml；
-            // Config::get_option 读的是 <APP_NAME>2.toml，是另一个文件。
-            // 读错存储的后果是这里永远拿到空串，设备从来没绑定过账号，
-            // 分组过滤形同虚设(服务端日志里一直是 "N peers (all)")。
-            account_token: LocalConfig::get_option("access_token"),
+            // 1.8 (D12): left empty on purpose. Account binding moved to the
+            // device-signed heartbeat and `/api/fast/bind`; this message is unsigned.
+            account_token: String::new(),
             ..Default::default()
         });
         socket.send(&msg_out).await?;

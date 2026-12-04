@@ -149,10 +149,12 @@ This also fixes an upstream defect: dropping a file from Explorer/Finder onto
 the remote pane used to ask the *remote* machine to send a local path, so the
 job failed. It now uploads, which is what the gesture means.
 
-### 8. The update check is turned off
+### 8. Upstream's update check is turned off
 
-**This fork never checks for updates and never asks anyone what the latest
-version is.** That is deliberate, not an oversight.
+**This fork never checks RustDesk's servers for updates and never asks them what
+the latest version is.** That is deliberate, not an oversight. (From 1.7 your
+*own* server can distribute updates instead, see item 12; the public binaries
+do not include that feature.)
 
 Upstream's check compares the latest release against `crate::VERSION`, which
 this fork keeps at its upstream base. Every later upstream release therefore
@@ -210,6 +212,52 @@ from what other projects document) are in
 [FastRustDesk.md, section 8](FastRustDesk.md#八macos-虚拟显示屏150) (Chinese).
 The controlling side needs 1.5.0 too to report its screen size and show the menu.
 
+### 11. Wake-on-LAN, safe restart, access log and alerts, Mac privacy screen, second screen (1.6)
+
+- **Wake-on-LAN**: the server picks an online device on the same LAN to send the magic packet.
+- **Safe restart**: a FileVault Mac restarted remotely comes back online on its own
+  (`fdesetup authrestart`; the password is typed each time and never stored).
+- **Access log and alerts**: who connected to which device and when; WeCom / Bark /
+  webhook notifications; remote disconnect; per-account IP / ID blacklists.
+- **Mac privacy screen**: the local screen goes dark or shows a notice while controlled,
+  and the Mac locks before it is restored.
+- **Second screen**: use a remote Mac as an extra display of the controlling machine.
+
+Wake-on-LAN and the access log need FastRDServer and a signed-in account.
+
+### 12. Updates distributed by your own server (1.7)
+
+Release manifests are signed with your own offline release key; the server only
+stores and forwards them, so a compromised server cannot ship a package devices
+accept. Stable and test channels, "upgrade this device" from the controlling side,
+and automatic rollback if the new build cannot reach the server.
+**You must rebuild the client with your own release public key**
+(`FAST_RELEASE_PUBKEY`); the public binaries do not have this feature.
+
+### 13. Hardening (1.8)
+
+The account and device API is HTTPS only (port 41120 by default), the login secret
+is additionally encrypted, the server keeps only token hashes, and passwordless
+same-account access no longer carries a token over the rendezvous link.
+**Configure the server by domain name**, and use a certificate that covers it.
+
+### 14. Networking: private-address direct links, UDP video, measured path choice (1.9)
+
+- Two devices on the same LAN or VPN **connect over their private addresses**,
+  racing the relay;
+- both the private path and the relay can run **KCP over UDP**, which keeps latency
+  much lower under loss;
+- when both paths work, the client **picks one by measurement** (loss, round trip,
+  queueing), and avoids VPNs that probe well but collapse under sustained video;
+- under bandwidth pressure it **drops frame rate before resolution**, encodes at the
+  size of the viewer's window, and the quality monitor shows the transmitted resolution;
+- **device names** are set on each device and reported to the server; the address
+  book and "Accessible devices" refresh promptly.
+
+Needs FastRDServer 1.9.3 with 41117/udp open. Details for items 11–14 are in
+[FastRustDesk.md](FastRustDesk.md), sections 9–12 (Chinese), and in
+[CHANGELOG.md](CHANGELOG.md).
+
 ## What FastRDServer adds
 
 This client with the stock open-source server gives you "RustDesk that performs
@@ -224,6 +272,10 @@ better". Pairing it with **FastRDServer** gives you the whole thing:
 | Devices grouped by account; you only see your own | ❌ | ✅ |
 | **Passwordless access within a group** | ❌ | ✅ |
 | Address book synced across machines | ❌ | ✅ |
+| Device names, Wake-on-LAN, access log and alerts | ❌ | ✅ |
+| Relay over UDP, measured path choice | ❌ | ✅ |
+| Private-address direct links (same LAN / VPN) | ❌ | ✅ |
+| Updates from your own server (requires your own build) | ❌ | ✅ |
 
 ## Platform support
 
@@ -293,7 +345,7 @@ The detailed documents are in Chinese.
 
 | File | Contents |
 |---|---|
-| [FastRustDesk.md](FastRustDesk.md) | Build and deploy: how the changes work, full build steps, deployment notes |
+| [FastRustDesk.md](FastRustDesk.md) | Build and deploy: how the changes work, full build steps, deployment notes; sections 9–12 cover 1.6–1.9 |
 | [FastRustDesk-SELFHOST.md](FastRustDesk-SELFHOST.md) | Running your own server |
 | [INSTALL-FastRustDesk-macos.md](INSTALL-FastRustDesk-macos.md) | macOS client install and configuration |
 | [INSTALL-FastRustDesk-windows.md](INSTALL-FastRustDesk-windows.md) | Windows client install and configuration |

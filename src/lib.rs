@@ -12,6 +12,9 @@ mod server;
 #[cfg(not(any(target_os = "ios")))]
 pub use self::server::*;
 mod client;
+// FastRustDesk 1.9 (P0-1): private-address candidates.
+mod fast_candidates;
+mod fast_relay;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
@@ -76,6 +79,10 @@ pub mod virtual_display_manager;
 // FastRustDesk: macOS virtual displays.
 #[cfg(target_os = "macos")]
 pub mod vdisplay;
+#[cfg(target_os = "macos")]
+pub mod fast_restart;
+/// FastRustDesk 1.7.0: updates from the self-hosted server.
+pub mod fast_update;
 #[cfg(target_os = "macos")]
 pub mod vdisplay_cli;
 

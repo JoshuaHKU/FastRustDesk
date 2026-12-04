@@ -3,6 +3,7 @@ import 'package:flutter_hbb/models/server_peers_model.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import 'login.dart';
 
 /// LOCAL FORK: the "Accessible devices" panel, backed by the self-hosted ID
 /// server instead of a RustDesk Server Pro account.
@@ -72,6 +73,30 @@ class _ServerDevicesState extends State<ServerDevices> {
   }
 
   Widget _buildBody(ServerPeersModel model) {
+    if (model.error == 'login_required') {
+      // FastRustDesk 1.8 (D05): the server lists devices to signed-in accounts only.
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.lock_outline, size: 40),
+              const SizedBox(height: 12),
+              Text(translate('fast_login_to_see_devices'),
+                  textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: () async {
+                  if (await loginDialog() == true) model.pull();
+                },
+                child: Text(translate('Login')),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     if (model.error.isNotEmpty) {
       // Show the server's own words. The common causes are a key mismatch and an
       // ID server that has not been upgraded to answer this request, and the

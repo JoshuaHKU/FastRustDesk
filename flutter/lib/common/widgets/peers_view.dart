@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:dynamic_layouts/dynamic_layouts.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
@@ -517,13 +518,21 @@ class AddressBookPeersView extends BasePeersView {
       : super(
           key: key,
           peerTabIndex: PeerTabIndex.ab,
+          // LOCAL FORK (109): hide this machine's own entry. Other machines
+          // add every account device, this one included, so without the
+          // filter each machine saw a card for itself.
           peerFilter: (Peer peer) =>
-              _hitTag(gFFI.abModel.selectedTags, peer.tags),
+              !_isSelf(peer) && _hitTag(gFFI.abModel.selectedTags, peer.tags),
           peerCardBuilder: (Peer peer) => AddressBookPeerCard(
             peer: peer,
             menuPadding: menuPadding,
           ),
         );
+
+  static bool _isSelf(Peer peer) {
+    final c = gFFI.serverModel.serverId;
+    return c is IDTextEditingController && c.id.isNotEmpty && c.id == peer.id;
+  }
 
   static bool _hitTag(List<dynamic> selectedTags, List<dynamic> idents) {
     if (selectedTags.isEmpty) {

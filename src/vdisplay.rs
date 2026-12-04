@@ -8,6 +8,15 @@
 //! creates or destroys displays to match it. Three demand sources stack:
 //! persistent (from config), session (toolbar, reclaimed after the last session
 //! ends) and local (tray/CLI, kept until `--server` exits).
+//!
+//! 1.8 (D16): the manager is owned by one thread, `vd-actor`. Native create /
+//! destroy (up to ~3.5 s) used to run under a global mutex that every new
+//! connection also took for `platform_additions()`, so one display being created
+//! held up every other login. Entry points now hand the actor a job (`call`
+//! waits for its result, `post` does not); after every job and every 1 s tick
+//! the actor publishes a `Snapshot` that `platform_additions()`, the tray and
+//! the status query read without waiting. The native calls still run off the
+//! main thread, which keeps pumping NSEvents (CGVirtualDisplay needs that).
 
 use hbb_common::{config::Config, log, message_proto::ClientDisplayInfo};
 use serde::{Deserialize, Serialize};
@@ -15,7 +24,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::{CStr, CString},
     os::raw::c_char,
-    sync::Mutex,
+    sync::{mpsc, Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -90,6 +99,10 @@ extern "C" {
         hz: *mut u32,
     ) -> i32;
     fn fr_vd_destroy(id: u32, wait_offline_ms: u32) -> i32;
+    // FastRustDesk 1.6.0, second screen (macos_vdisplay.m).
+    fn fr_vd_set_origin(id: u32, x: i32, y: i32) -> i32;
+    fn fr_vd_bounds(id: u32, x: *mut i32, y: *mut i32, w: *mut i32, h: *mut i32) -> i32;
+    fn fr_main_display() -> u32;
     fn fr_vd_find(vendor: u32, product: u32, serial: u32) -> u32;
     fn fr_vd_list_online(out: *mut FrDisp, cap: u32) -> u32;
     fn fr_vd_wait_quiet(quiet_ms: u32, max_ms: u32);
@@ -180,6 +193,10 @@ impl SlotConfig {
         )
     }
 }
+
+/// Name of a "become a second screen" display. Also how a leftover one (from a
+/// crash mid-session) is recognised and dropped at startup.
+pub const SECOND_SCREEN_NAME: &str = "FastRustDesk Second Screen";
 
 fn default_name(slot: u8) -> String {
     format!("FastRustDesk Virtual Display {}", slot)
@@ -332,13 +349,125 @@ struct Manager {
     reclaim_at: Option<Instant>,
     probe: Option<(bool, String)>,
     inited: bool,
+    /// FastRustDesk 1.6.0: conn id -> slot of its "become a second screen" display.
+    second: HashMap<i32, u8>,
 }
 
-lazy_static::lazy_static! {
-    static ref MANAGER: Mutex<Manager> = Mutex::new(Manager::default());
-    /// Last status JSON, readable without the manager lock (tray runs on the main
-    /// thread and must never wait behind a create).
-    static ref STATUS_CACHE: Mutex<String> = Mutex::new(String::new());
+// ------------------------------------------------------------------ actor (D16)
+
+type Job<S> = Box<dyn FnOnce(&mut S) + Send>;
+
+/// One thread owning a state `S`; jobs run there in order. Generic so the
+/// mechanics are testable without the native layer.
+pub(crate) struct Executor<S> {
+    tx: mpsc::Sender<Job<S>>,
+}
+
+impl<S: Send + 'static> Executor<S> {
+    /// `idle` runs every `period` without a job; `after` runs after every job
+    /// and every idle round (here: publishing the snapshot).
+    pub(crate) fn spawn(
+        name: &str,
+        mut state: S,
+        period: Duration,
+        idle: fn(&mut S),
+        after: fn(&mut S),
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<Job<S>>();
+        let spawned = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                after(&mut state);
+                loop {
+                    match rx.recv_timeout(period) {
+                        Ok(job) => {
+                            // A panicking job must not take the actor (and with it
+                            // every later caller) down.
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut state)))
+                                .is_err()
+                            {
+                                log::error!("vdisplay: a job panicked; the actor keeps running");
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => idle(&mut state),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    after(&mut state);
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("vdisplay: cannot start the actor thread: {}", e);
+        }
+        Self { tx }
+    }
+
+    /// Runs `f` on the actor and waits for its result. Blocking: async callers
+    /// use spawn_blocking (and a timeout where a slow create must not hold
+    /// them up).
+    pub(crate) fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut S) -> R + Send + 'static,
+    ) -> Result<R, String> {
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Box::new(move |s: &mut S| {
+                let _ = rtx.send(f(s));
+            }))
+            .map_err(|_| "virtual display actor is not running".to_owned())?;
+        rrx.recv()
+            .map_err(|_| "virtual display actor dropped the request".to_owned())
+    }
+
+    /// Queues `f` without waiting.
+    pub(crate) fn post(&self, f: impl FnOnce(&mut S) + Send + 'static) {
+        if self.tx.send(Box::new(f)).is_err() {
+            log::error!("vdisplay: actor not running, job dropped");
+        }
+    }
+}
+
+/// What readers may know without asking the actor.
+#[derive(Clone, Debug)]
+struct Snapshot {
+    /// None until the actor has probed CGVirtualDisplay.
+    supported: Option<Result<(), String>>,
+    /// slot -> display id of the live displays.
+    live: Vec<(u8, u32)>,
+    status: String,
+}
+
+static SNAPSHOT: OnceLock<parking_lot::RwLock<Arc<Snapshot>>> = OnceLock::new();
+static ACTOR: OnceLock<Executor<Manager>> = OnceLock::new();
+
+fn snapshot_cell() -> &'static parking_lot::RwLock<Arc<Snapshot>> {
+    SNAPSHOT.get_or_init(|| {
+        parking_lot::RwLock::new(Arc::new(Snapshot {
+            supported: None,
+            live: Vec::new(),
+            status: String::new(),
+        }))
+    })
+}
+
+fn snapshot() -> Arc<Snapshot> {
+    snapshot_cell().read().clone()
+}
+
+fn publish(m: &mut Manager) {
+    let status = m.status_value().to_string();
+    let mut live: Vec<(u8, u32)> = m.live.iter().map(|(s, l)| (*s, l.display_id)).collect();
+    live.sort();
+    *snapshot_cell().write() = Arc::new(Snapshot {
+        supported: Some(supported_reason(m)),
+        live,
+        status,
+    });
+}
+
+fn actor() -> &'static Executor<Manager> {
+    ACTOR.get_or_init(|| {
+        Executor::spawn("vd-actor", Manager::default(), Duration::from_secs(1), tick, publish)
+    })
 }
 
 fn probe_result(m: &mut Manager) -> (bool, String) {
@@ -371,7 +500,10 @@ fn supported_reason(m: &mut Manager) -> Result<(), String> {
 }
 
 pub fn is_supported() -> bool {
-    supported_reason(&mut MANAGER.lock().unwrap()).is_ok()
+    match &snapshot().supported {
+        Some(r) => r.is_ok(),
+        None => actor().call(|m| supported_reason(m).is_ok()).unwrap_or(false),
+    }
 }
 
 impl Manager {
@@ -391,6 +523,32 @@ impl Manager {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+        // P0 2026-11-29: while a virtual display is the only active one, WindowServer
+        // keeps it after its creator is gone, owned by nobody, so the wait above
+        // can run out. The same identity would then be refused; take a new serial
+        // (losing only macOS's remembered arrangement for this slot) and keep it.
+        let rotated;
+        let c = if unsafe { fr_vd_find(VENDOR, product, c.serial) } != 0
+            && !self.live.values().any(|l| l.display_id == stale)
+        {
+            let mut n = c.clone();
+            n.serial = new_serial();
+            log::warn!(
+                "vdisplay: slot {} identity still held by an orphaned display, serial {:08x} -> {:08x}",
+                c.slot,
+                c.serial,
+                n.serial
+            );
+            let mut configs = load_configs();
+            if let Some(x) = configs.iter_mut().find(|x| x.slot == c.slot) {
+                x.serial = n.serial;
+                save_configs(&configs);
+            }
+            rotated = n;
+            &rotated
+        } else {
+            c
+        };
         let (modes, mw, mh) = modes_for(c);
         let name = CString::new(if c.name.is_empty() {
             default_name(c.slot)
@@ -563,7 +721,6 @@ impl Manager {
                 (false, false, _) => {}
             }
         }
-        self.refresh_status_cache();
     }
 
     /// Change a live slot to `c`: switch mode if declared, else recreate it with
@@ -583,11 +740,6 @@ impl Manager {
         );
         unsafe { fr_vd_destroy(old.display_id, 1500) };
         let _ = self.create(c);
-    }
-
-    fn refresh_status_cache(&mut self) {
-        let s = self.status_value().to_string();
-        *STATUS_CACHE.lock().unwrap() = s;
     }
 
     fn status_value(&mut self) -> serde_json::Value {
@@ -650,37 +802,37 @@ impl Manager {
 
 // ------------------------------------------------------------------ public API
 
-/// Start the manager in `--server`: create persistent displays and run the
-/// reclaim timer. Safe to call more than once.
+/// Start the manager in `--server`: create persistent displays; the actor's
+/// 1 s tick runs the reclaim timer from then on. Safe to call more than once.
 pub fn init() {
-    {
-        let mut m = MANAGER.lock().unwrap();
+    actor().post(|m| {
         if m.inited {
             return;
         }
         m.inited = true;
-    }
-    std::thread::spawn(|| {
         // Let WindowServer settle after login before creating anything (Crisp).
         std::thread::sleep(Duration::from_millis(800));
-        {
-            let mut m = MANAGER.lock().unwrap();
-            if let Err(e) = supported_reason(&mut m) {
-                log::info!("vdisplay: unavailable: {}", e);
-                m.refresh_status_cache();
-                return;
-            }
-            m.reconcile();
+        if let Err(e) = supported_reason(m) {
+            log::info!("vdisplay: unavailable: {}", e);
+            return;
         }
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            tick();
+        // A second-screen slot only lives as long as its session.
+        let mut configs = load_configs();
+        let before = configs.len();
+        configs.retain(|c| c.name != SECOND_SCREEN_NAME);
+        if configs.len() != before {
+            log::info!("vdisplay: dropped {} leftover second-screen slot(s)", before - configs.len());
+            save_configs(&configs);
         }
+        m.reconcile();
     });
 }
 
-fn tick() {
-    let mut m = MANAGER.lock().unwrap();
+/// Every second on the actor (idle rounds): reclaim session displays.
+fn tick(m: &mut Manager) {
+    if !m.inited {
+        return;
+    }
     if let Some(t) = m.reclaim_at {
         if Instant::now() >= t && m.sessions.is_empty() {
             log::info!("vdisplay: reclaiming session displays");
@@ -695,9 +847,19 @@ fn tick() {
 
 /// Called before the display list is built for a new remote session.
 /// Returns the display id the session should start on, if any (decisions 1-3).
-pub fn on_login(conn_id: i32, cdi: Option<&ClientDisplayInfo>) -> Option<u32> {
-    let mut m = MANAGER.lock().unwrap();
-    if let Err(e) = supported_reason(&mut m) {
+/// Blocks until the actor has done it (a create takes up to ~3.5 s): the
+/// connection runs it in spawn_blocking with a timeout (D16).
+pub fn on_login(conn_id: i32, cdi: Option<ClientDisplayInfo>) -> Option<u32> {
+    actor()
+        .call(move |m| on_login_in(m, conn_id, cdi.as_ref()))
+        .unwrap_or_else(|e| {
+            log::warn!("vdisplay: login of conn {}: {}", conn_id, e);
+            None
+        })
+}
+
+fn on_login_in(m: &mut Manager, conn_id: i32, cdi: Option<&ClientDisplayInfo>) -> Option<u32> {
+    if let Err(e) = supported_reason(m) {
         log::debug!("vdisplay: unavailable for conn {}: {}", conn_id, e);
         return None;
     }
@@ -705,6 +867,9 @@ pub fn on_login(conn_id: i32, cdi: Option<&ClientDisplayInfo>) -> Option<u32> {
     m.reclaim_at = None;
     let (tw, th, thidpi) = resolve_target(cdi, opt_bool(OPT_HIDPI, true));
     m.targets.insert(conn_id, (tw, th, thidpi));
+    if let Some(c) = cdi.filter(|c| c.second_screen) {
+        return second_screen_login(m, conn_id, (tw, th, thidpi), c.placement);
+    }
     log::info!(
         "vdisplay: conn {} controller {:?} -> target {}x{} hidpi={}",
         conn_id,
@@ -753,10 +918,87 @@ pub fn on_login(conn_id: i32, cdi: Option<&ClientDisplayInfo>) -> Option<u32> {
     None
 }
 
+/// Where to put a second screen of size (w, h) next to `main` (x, y, w, h), all in
+/// points. placement: 0 right, 1 left, 2 above, 3 below; top or left edges aligned.
+pub fn second_screen_origin(main: (i32, i32, i32, i32), w: i32, h: i32, placement: i32) -> (i32, i32) {
+    let (mx, my, mw, mh) = main;
+    match placement {
+        1 => (mx - w, my),
+        2 => (mx, my - h),
+        3 => (mx, my + mh),
+        _ => (mx + mw, my),
+    }
+}
+
+/// FastRustDesk 1.6.0 (design 7.3): a dedicated display the size of the
+/// controller's screen, next to the main display, for this session only.
+fn second_screen_login(m: &mut Manager, conn_id: i32, target: (u32, u32, bool), placement: i32) -> Option<u32> {
+    if !opt_bool(OPT_ALLOW_REMOTE, true) {
+        log::info!("vdisplay: second screen refused for conn {}: remote changes disabled", conn_id);
+        return None;
+    }
+    let mut configs = load_configs();
+    // A free slot, else one that is neither persistent nor in use.
+    let slot = Manager::first_free_slot(&configs).or_else(|| {
+        configs
+            .iter()
+            .find(|c| !c.persistent && !m.live.contains_key(&c.slot))
+            .map(|c| c.slot)
+    });
+    let Some(slot) = slot else {
+        log::warn!("vdisplay: second screen for conn {}: all {} slots busy", conn_id, MAX_SLOTS);
+        return None;
+    };
+    let (w, h, hidpi) = target;
+    configs.retain(|c| c.slot != slot);
+    let mut c = SlotConfig::new(slot, w, h, hidpi);
+    c.name = SECOND_SCREEN_NAME.to_owned();
+    log::info!("vdisplay: conn {} second screen, slot {} {} placement {}", conn_id, slot, c.label(), placement);
+    configs.push(c);
+    configs.sort_by_key(|c| c.slot);
+    save_configs(&configs);
+    m.demand.entry(slot).or_default().insert(Source::Session(conn_id));
+    m.second.insert(conn_id, slot);
+    m.reconcile();
+    let did = m.live.get(&slot).map(|l| l.display_id)?;
+    let main = unsafe { fr_main_display() };
+    if main != did {
+        let (mut mx, mut my, mut mw, mut mh) = (0, 0, 0, 0);
+        let (mut vx, mut vy, mut vw, mut vh) = (0, 0, 0, 0);
+        let ok = unsafe {
+            fr_vd_bounds(main, &mut mx, &mut my, &mut mw, &mut mh) == 1
+                && fr_vd_bounds(did, &mut vx, &mut vy, &mut vw, &mut vh) == 1
+        };
+        if ok {
+            let (x, y) = second_screen_origin((mx, my, mw, mh), vw, vh, placement);
+            let rc = unsafe { fr_vd_set_origin(did, x, y) };
+            log::info!("vdisplay: second screen {} placed at ({}, {}) rc={}", did, x, y, rc);
+            unsafe { fr_vd_wait_quiet(300, 2000) };
+        }
+    }
+    Some(did)
+}
+
 /// Called when a remote connection ends; `remote_left` is the number still open.
+/// Runs from a destructor (connection.rs), so it only queues the work (D16).
 pub fn on_conn_closed(conn_id: i32, remote_left: usize) {
-    let mut m = MANAGER.lock().unwrap();
+    actor().post(move |m| on_conn_closed_in(m, conn_id, remote_left));
+}
+
+fn on_conn_closed_in(m: &mut Manager, conn_id: i32, remote_left: usize) {
     m.targets.remove(&conn_id);
+    // A second screen goes away with its session, at once: windows left on a
+    // display nobody can see are worse than a reconnect re-creating it.
+    if let Some(slot) = m.second.remove(&conn_id) {
+        log::info!("vdisplay: conn {} ended, removing second screen slot {}", conn_id, slot);
+        if let Some(d) = m.demand.get_mut(&slot) {
+            d.retain(|s| *s != Source::Session(conn_id));
+        }
+        let mut configs = load_configs();
+        configs.retain(|c| !(c.slot == slot && c.name == SECOND_SCREEN_NAME));
+        save_configs(&configs);
+        m.reconcile();
+    }
     if !m.sessions.remove(&conn_id) && remote_left > 0 {
         return;
     }
@@ -771,14 +1013,16 @@ pub fn on_conn_closed(conn_id: i32, remote_left: usize) {
             m.reclaim_at = Some(Instant::now() + Duration::from_secs(keep as u64));
             log::info!("vdisplay: last session closed, reclaim in {} s", keep);
         }
-        m.refresh_status_cache();
-    }
+        }
 }
 
 /// Toolbar `ToggleVirtualDisplay` (slot 1..=4, or -1 for all session displays).
 pub fn toggle(conn_id: i32, slot: i32, on: bool) -> Result<(), String> {
-    let mut m = MANAGER.lock().unwrap();
-    supported_reason(&mut m)?;
+    actor().call(move |m| toggle_in(m, conn_id, slot, on))?
+}
+
+fn toggle_in(m: &mut Manager, conn_id: i32, slot: i32, on: bool) -> Result<(), String> {
+    supported_reason(m)?;
     if !opt_bool(OPT_ALLOW_REMOTE, true) {
         return Err("mac_vd_remote_disabled_tip".to_owned());
     }
@@ -831,9 +1075,22 @@ pub fn toggle(conn_id: i32, slot: i32, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// `ChangeResolution` for one of our displays. `None` = not ours, use the normal path.
-pub fn set_resolution(display_id: u32, w: u32, h: u32) -> Option<Result<(), String>> {
-    let mut m = MANAGER.lock().unwrap();
+/// `ChangeResolution` for one of our displays. False = not ours, use the
+/// normal path. True = queued on the actor (the connection's message loop
+/// must not wait for a recreate, D16); failures are logged.
+pub fn set_resolution(display_id: u32, w: u32, h: u32) -> bool {
+    if !snapshot().live.iter().any(|(_, d)| *d == display_id) {
+        return false;
+    }
+    actor().post(move |m| match set_resolution_in(m, display_id, w, h) {
+        Some(Err(e)) => log::error!("vdisplay: change resolution of {} failed: {}", display_id, e),
+        Some(Ok(())) => log::info!("vdisplay: display {} now {}x{}", display_id, w, h),
+        None => log::warn!("vdisplay: display {} is no longer ours", display_id),
+    });
+    true
+}
+
+fn set_resolution_in(m: &mut Manager, display_id: u32, w: u32, h: u32) -> Option<Result<(), String>> {
     let slot = m
         .live
         .iter()
@@ -865,27 +1122,34 @@ pub fn set_resolution(display_id: u32, w: u32, h: u32) -> Option<Result<(), Stri
 }
 
 /// Peer-info additions for the controlling side (FastRustDesk.md 8.6).
+/// Reads the snapshot only: every login calls this, and it must never wait
+/// behind a create (D16). Before the first probe it reports nothing, like an
+/// unsupported Mac.
 pub fn platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
-    let mut m = MANAGER.lock().unwrap();
-    if supported_reason(&mut m).is_err() {
+    let snap = snapshot();
+    if !matches!(snap.supported, Some(Ok(()))) {
         return map;
     }
     let configs = load_configs();
-    let mut live: Vec<u8> = m.live.keys().cloned().collect();
-    live.sort();
+    let live: Vec<u8> = snap.live.iter().map(|(s, _)| *s).collect();
     let slots: Vec<serde_json::Value> = (1..=MAX_SLOTS)
         .map(|s| {
             let c = configs.iter().find(|c| c.slot == s);
             serde_json::json!({
                 "slot": s,
                 "label": c.map(|c| c.label()).unwrap_or_default(),
-                "active": m.live.contains_key(&s),
+                "active": live.contains(&s),
                 "persistent": c.map(|c| c.persistent).unwrap_or(false),
             })
         })
         .collect();
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));
+    // FastRustDesk 1.6.0: the controller offers "become a second screen".
+    map.insert(
+        "fast_second_screen".into(),
+        serde_json::json!(opt_bool(OPT_ALLOW_REMOTE, true) as i32),
+    );
     map.insert("rustdesk_virtual_displays".into(), serde_json::json!(live));
     map.insert("mac_vd_slots".into(), serde_json::json!(slots));
     map.insert(
@@ -897,15 +1161,20 @@ pub fn platform_additions() -> serde_json::Map<String, serde_json::Value> {
 
 /// Status JSON (FastRustDesk.md 8.2). Never blocks: the tray calls this on the main thread.
 pub fn status_json_cached() -> String {
-    STATUS_CACHE.lock().unwrap().clone()
+    snapshot().status.clone()
 }
 
-/// Status JSON, freshly computed.
+/// Status JSON for the settings page / CLI: the snapshot, which the actor
+/// refreshes after every job and every second, so it does not wait behind a
+/// create either. Only before the actor's first round does it ask the actor.
 pub fn status_json() -> String {
-    let mut m = MANAGER.lock().unwrap();
-    m.refresh_status_cache();
-    let v = m.status_value();
-    v.to_string()
+    let s = snapshot();
+    if !s.status.is_empty() {
+        return s.status.clone();
+    }
+    actor()
+        .call(|m| m.status_value().to_string())
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize, Default)]
@@ -934,9 +1203,12 @@ fn validate_size(w: u32, h: u32, hidpi: bool) -> Result<bool, String> {
 /// Local management command (FastRustDesk.md 8.2). Returns a short result text.
 pub fn command(json: &str) -> Result<String, String> {
     let c: Cmd = serde_json::from_str(json).map_err(|e| format!("bad command: {}", e))?;
-    let mut m = MANAGER.lock().unwrap();
+    actor().call(move |m| command_in(m, c))?
+}
+
+fn command_in(m: &mut Manager, c: Cmd) -> Result<String, String> {
     if c.cmd != "opt" {
-        supported_reason(&mut m)?;
+        supported_reason(m)?;
     }
     let mut configs = load_configs();
     let slot_num = |v: &Option<serde_json::Value>| -> Option<u8> {
@@ -1074,12 +1346,10 @@ pub fn command(json: &str) -> Result<String, String> {
                 _ => return Err(format!("unknown option {}", key)),
             };
             Config::set_option(k.to_owned(), v);
-            m.refresh_status_cache();
-            Ok("ok".to_owned())
+                    Ok("ok".to_owned())
         }
         other => Err(format!("unknown command {}", other)),
     };
-    m.refresh_status_cache();
     res
 }
 
@@ -1105,6 +1375,106 @@ pub fn probe_report() -> (i32, String) {
 mod tests {
     use super::*;
 
+    // ---------------------------------------------------------------- actor (D16)
+
+    #[derive(Default)]
+    struct Probe {
+        jobs: Vec<u32>,
+        idle: u32,
+        // Per executor, not a shared static: tests run in parallel and every
+        // executor's idle rounds call `after`, so a static was overwritten with
+        // 0 by other tests (it failed every run once the suite got slower).
+        published: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    fn idle(p: &mut Probe) {
+        p.idle += 1;
+    }
+
+    fn after(p: &mut Probe) {
+        p.published.store(p.jobs.len() as u32, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn exec() -> Executor<Probe> {
+        exec_with(Probe::default())
+    }
+
+    fn exec_with(p: Probe) -> Executor<Probe> {
+        Executor::spawn("vd-test", p, Duration::from_millis(50), idle, after)
+    }
+
+    #[test]
+    fn post_does_not_wait_and_jobs_run_in_order() {
+        let e = exec();
+        let t = Instant::now();
+        e.post(|p| {
+            std::thread::sleep(Duration::from_millis(300));
+            p.jobs.push(1);
+        });
+        e.post(|p| p.jobs.push(2));
+        assert!(t.elapsed() < Duration::from_millis(100), "post waited");
+        let order = e.call(|p| {
+            p.jobs.push(3);
+            p.jobs.clone()
+        });
+        assert_eq!(order.unwrap(), vec![1, 2, 3]);
+        assert!(t.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_waiting_caller_can_give_up_while_the_job_finishes() {
+        let e = std::sync::Arc::new(exec());
+        let e2 = e.clone();
+        let (tx, rx) = mpsc::channel();
+        // Like connection.rs: the login waits at most a bounded time.
+        std::thread::spawn(move || {
+            let r = e2.call(|p| {
+                std::thread::sleep(Duration::from_millis(400));
+                p.jobs.push(7);
+                7
+            });
+            let _ = tx.send(r);
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "should still be running");
+        // The work is not lost: the next call sees it.
+        assert_eq!(e.call(|p| p.jobs.clone()).unwrap(), vec![7]);
+        assert_eq!(rx.recv().unwrap().unwrap(), 7);
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_stop_the_actor() {
+        let e = exec();
+        e.post(|_| panic!("boom"));
+        assert_eq!(e.call(|p| {
+            p.jobs.push(9);
+            p.jobs.len()
+        }).unwrap(), 1);
+    }
+
+    #[test]
+    fn idle_rounds_tick_and_publish() {
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let e = exec_with(Probe { published: published.clone(), ..Default::default() });
+        std::thread::sleep(Duration::from_millis(250));
+        let n = e.call(|p| p.idle).unwrap();
+        assert!(n >= 2, "idle ran {} times", n);
+        e.call(|p| p.jobs.push(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(published.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn readers_never_wait_behind_a_slow_job() {
+        // The snapshot is what platform_additions() and the tray read: it must
+        // answer while the actor is busy with a create.
+        let e = exec();
+        e.post(|_| std::thread::sleep(Duration::from_millis(500)));
+        let t = Instant::now();
+        let _ = platform_additions();
+        let _ = status_json_cached();
+        assert!(t.elapsed() < Duration::from_millis(50), "a reader waited {:?}", t.elapsed());
+    }
+
     fn cdi(w: i32, h: i32) -> ClientDisplayInfo {
         ClientDisplayInfo {
             width: w,
@@ -1112,6 +1482,16 @@ mod tests {
             scale: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn second_screen_placement() {
+        let main = (0, 0, 2560, 1440);
+        assert_eq!(second_screen_origin(main, 1920, 1080, 0), (2560, 0));
+        assert_eq!(second_screen_origin(main, 1920, 1080, 1), (-1920, 0));
+        assert_eq!(second_screen_origin(main, 1920, 1080, 2), (0, -1080));
+        assert_eq!(second_screen_origin(main, 1920, 1080, 3), (0, 1440));
+        assert_eq!(second_screen_origin(main, 1920, 1080, 9), (2560, 0));
     }
 
     #[test]

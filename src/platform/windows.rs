@@ -98,6 +98,8 @@ use windows_service::{
 use winreg::{enums::*, RegKey};
 
 mod acl;
+// FastRustDesk 1.8 (D07): the SYSTEM updater's directories.
+pub mod fast_secure_dir;
 mod installer_handoff;
 mod installer_shell;
 pub(crate) use acl::current_process_user_sid_string;

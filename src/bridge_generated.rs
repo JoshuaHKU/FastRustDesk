@@ -2424,6 +2424,29 @@ fn wire_main_http_request_impl(
         },
     )
 }
+fn wire_main_fast_login_impl(port_: MessagePort, req_json: impl Wire2Api<String> + UnwindSafe) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap::<_, _, _, String>(
+        WrapInfo {
+            debug_name: "main_fast_login",
+            port: Some(port_),
+            mode: FfiCallMode::Normal,
+        },
+        move || {
+            let api_req_json = req_json.wire2api();
+            move |task_callback| Ok(main_fast_login(api_req_json))
+        },
+    )
+}
+fn wire_main_get_api_ca_impl() -> support::WireSyncReturn {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync(
+        WrapInfo {
+            debug_name: "main_get_api_ca",
+            port: None,
+            mode: FfiCallMode::Sync,
+        },
+        move || Ok(main_get_api_ca()),
+    )
+}
 fn wire_main_get_local_option_impl(
     key: impl Wire2Api<String> + UnwindSafe,
 ) -> support::WireSyncReturn {

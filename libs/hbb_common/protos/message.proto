@@ -98,6 +98,24 @@ message ClientDisplayInfo {
   int32 width = 1;   // logical width in points
   int32 height = 2;  // logical height in points
   double scale = 3;  // backing scale: 2.0 on Retina, 1.5 for Windows at 150%
+  // FastRustDesk 1.6.0, "become a second screen": the controlled Mac creates a
+  // dedicated virtual display of this size for the session and places it next
+  // to its main display. placement: 0 right, 1 left, 2 above, 3 below.
+  bool second_screen = 4;
+  int32 placement = 5;
+}
+
+// FastRustDesk 1.6.0: restart a FileVault Mac and unlock it once on the way back
+// (`fdesetup authrestart`), so it comes back online without anyone at the login
+// screen. Sent inside the encrypted session; the controlled side never stores it.
+message FastAuthRestart {
+  string username = 1;
+  string password = 2;
+}
+
+message FastAuthRestartResult {
+  bool ok = 1;
+  string error = 2;
 }
 
 message Terminal {
@@ -706,6 +724,13 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  // FastRustDesk 1.9 (b107): the viewer asks the host not to lower the capture
+  // resolution on a slow link (it lowers the frame rate instead).
+  BoolOption fast_keep_resolution = 1001;
+  // FastRustDesk 1.9 (b108): physical pixels the viewer's window gives the
+  // display, `width << 16 | height`; the host encodes no larger. 0 = not set,
+  // negative = no limit (original size, several displays).
+  int32 fast_view_size = 1002;
 }
 
 message TestDelay {
@@ -869,6 +894,9 @@ message Misc {
     DisplayResolution change_display_resolution = 36;
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
+    // FastRustDesk extensions use 1000+ so upstream additions cannot collide.
+    FastAuthRestart fast_auth_restart = 1001;
+    FastAuthRestartResult fast_auth_restart_result = 1002;
   }
 }
 

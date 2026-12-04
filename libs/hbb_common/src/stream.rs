@@ -135,6 +135,8 @@ impl Stream {
 
     #[inline]
     pub fn from(stream: TcpStream, stream_addr: SocketAddr) -> Self {
+        // FastRustDesk 1.9 (P0-2): accepted sessions get the same send backpressure.
+        crate::tcp::set_notsent_lowat(&stream);
         Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
     }
 

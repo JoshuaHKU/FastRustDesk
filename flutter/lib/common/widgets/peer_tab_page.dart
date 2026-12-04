@@ -57,14 +57,22 @@ class _PeerTabPageState extends State<PeerTabPage>
         AddressBook(
           menuPadding: _menuPadding(),
         ),
-        ({dynamic hint}) => gFFI.abModel.pullAb(
-            force: hint == null ? ForcePullAb.listAndCurrent : null,
-            quiet: false)),
+        // LOCAL FORK (109): also refresh the roster, which adds devices that
+        // joined the account since; the pull skips the address book itself
+        // when it is already loaded and nothing was forced.
+        ({dynamic hint}) async {
+          await gFFI.abModel.pullAb(
+              force: hint == null ? ForcePullAb.listAndCurrent : null,
+              quiet: false);
+          await gFFI.serverPeersModel.pull(quiet: true);
+        }),
     _TabEntry(
       ServerDevices(
         menuPadding: _menuPadding(),
       ),
-      ({dynamic hint}) => gFFI.groupModel.pull(force: hint == null),
+      // LOCAL FORK (109): this panel is backed by ServerPeersModel, not the
+      // upstream (Server Pro) group model; refresh it on every switch.
+      ({dynamic hint}) => gFFI.serverPeersModel.pull(quiet: hint != null),
     ),
   ];
   RelativeRect? mobileTabContextMenuPos;

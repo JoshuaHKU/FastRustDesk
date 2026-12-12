@@ -1,5 +1,11 @@
 [中文](README.md) | **English**
 
+> **⚠️ This repository is no longer maintained. The project has moved to [QuickRemoteDesk](https://github.com/JoshuaHKU/QuickRemoteDesk).**
+>
+> FastRustDesk (client) and FastRDServer (server) have been merged into QuickRemoteDesk: the client is now **QRDesk** and the server **QRDeskServer / QRDeskRelay**, with versions restarting at 1.0.0. The new release brings major improvements in macOS CPU usage, low-bandwidth transport, virtual displays and direct IPv6 connections. Download it from [QuickRemoteDesk Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) and deploy its server fresh, following its documentation.
+>
+> This repository is kept as a read-only archive; v1.9.0 is its final release.
+
 # FastRustDesk
 
 **Self-hosted remote desktop for Windows ↔ macOS**, an **unofficial fork** of

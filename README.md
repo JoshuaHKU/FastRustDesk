@@ -1,5 +1,11 @@
 **中文** | [English](README-EN.md)
 
+> **⚠️ 本仓库已停止维护，项目已迁移到 [QuickRemoteDesk](https://github.com/JoshuaHKU/QuickRemoteDesk)。**
+>
+> FastRustDesk（客户端）与 FastRDServer（服务端）已合并为 QuickRemoteDesk：客户端更名为 **QRDesk**，服务端更名为 **QRDeskServer / QRDeskRelay**，版本从 1.0.0 重新开始。新版在 macOS CPU 占用、低带宽传输、虚拟显示屏、IPv6 直连等方面有大幅改进。请到 [QuickRemoteDesk Releases](https://github.com/JoshuaHKU/QuickRemoteDesk/releases) 下载，并按其文档全新部署服务端。
+>
+> 本仓库保留为只读归档，v1.9.0 是最后一版。
+
 # FastRustDesk
 
 **Windows ↔ macOS 互控的自建远程桌面**，基于 [RustDesk](https://github.com/rustdesk/rustdesk) v1.4.9 的**非官方分支**。
